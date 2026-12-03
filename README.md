@@ -110,13 +110,20 @@ npm run deploy          # Syncs files to server, rebuilds Docker container
 npm run deploy-commands # Registers slash commands with Discord (run after adding/changing commands)
 ```
 
-The deploy script (`deploy.ps1`) SCPs project files to the production server and runs `docker compose up -d --build`.
+The deploy script (`deploy.ps1`) SCPs project files, including `.dockerignore`,
+to the production server and runs `scripts/safe-deploy.sh`. The GitHub Action
+runs the same script after syncing `main`.
 
-The shared deploy script builds before draining, waits for coding jobs and chat
-turns, tags the running image as `moomie-bot-bot:rollback`, recreates the
-container, and restores that image automatically if the health check fails.
+The shared deploy script pulls current base images and builds before draining,
+waits for coding jobs and chat turns, tags the running image as
+`moomie-bot-bot:rollback`, recreates the container, and restores that image
+automatically if the health check fails.
 After a successful health check it removes the temporary rollback image so the
 previous release does not consume disk between deployments.
+
+After deploying a Node security update, verify the running version with
+`docker exec moomie-bot node --version`; pulling a tag only gets the version
+published by its image maintainer.
 
 Production lives at `/opt/moomie-bot` on `schemes.me`. The nginx vhost,
 TLS, daily backup cron, and broader server config are tracked in the
