@@ -110,20 +110,25 @@ npm run deploy          # Syncs files to server, rebuilds Docker container
 npm run deploy-commands # Registers slash commands with Discord (run after adding/changing commands)
 ```
 
-The deploy script (`deploy.ps1`) SCPs project files, including `.dockerignore`,
-to the production server and runs `scripts/safe-deploy.sh`. The GitHub Action
-runs the same script after syncing `main`.
+The GitHub Action builds the production image on a GitHub-hosted runner, pushes
+it to GHCR tagged with the commit SHA, then deploys that exact image to the
+server. It passes a short-lived `GITHUB_TOKEN` to the server for the pull and
+removes the temporary Docker credentials afterward. No registry credential is
+persisted on the host. The server no longer needs to build images for the
+automated deployment.
 
-The shared deploy script pulls current base images and builds before draining,
-waits for coding jobs and chat turns, tags the running image as
+The shared deploy script pulls the prebuilt image before draining, waits for
+coding jobs and chat turns, tags the running image as
 `moomie-bot-bot:rollback`, recreates the container, and restores that image
-automatically if the health check fails.
-After a successful health check it removes the temporary rollback image so the
-previous release does not consume disk between deployments.
+automatically if the health check fails. Manual deployments through
+`deploy.ps1` still build on the server and therefore need sufficient disk space.
+The deployment refuses to start a pull when Docker has less than 5 GiB free,
+or a manual local build when it has less than 8 GiB free. It removes the
+temporary rollback image after a successful health check; Docker manages its
+build cache separately.
 
 After deploying a Node security update, verify the running version with
-`docker exec moomie-bot node --version`; pulling a tag only gets the version
-published by its image maintainer.
+`docker exec moomie-bot node --version`.
 
 Production lives at `/opt/moomie-bot` on `schemes.me`. The nginx vhost,
 TLS, daily backup cron, and broader server config are tracked in the
