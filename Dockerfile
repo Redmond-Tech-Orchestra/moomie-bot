@@ -14,6 +14,8 @@ RUN npm run build
 # --- Production stage ---
 FROM mcr.microsoft.com/devcontainers/javascript-node:22
 
+LABEL org.opencontainers.image.source="https://github.com/Redmond-Tech-Orchestra/moomie-bot"
+
 # Git identity for the coding agent's commits (system-wide so non-root `node` sees it)
 RUN git config --system user.name "moomie-bot[bot]" \
  && git config --system user.email "moomie-bot[bot]@users.noreply.github.com"
