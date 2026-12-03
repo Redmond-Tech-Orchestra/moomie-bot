@@ -62,8 +62,8 @@ if [ -n "$current_image" ]; then
   docker image tag "$current_image" "$ROLLBACK_IMAGE"
 fi
 
-echo "==> Building new image (running container untouched)…"
-docker compose build
+echo "==> Building new image with current base images (running container untouched)…"
+docker compose build --pull
 
 if [ "$FORCE" = "1" ]; then
   echo "==> Skipping drain wait (force)."

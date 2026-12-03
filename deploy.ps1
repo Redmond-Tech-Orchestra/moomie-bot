@@ -11,7 +11,10 @@ $Remote = if ($env:DEPLOY_HOST) { $env:DEPLOY_HOST } else { "peter@schemes.me" }
 $RemoteDir = "/opt/moomie-bot"
 
 # Files/dirs to upload (excludes node_modules, .env, data, uploads, workspace, .git)
-$items = @("src", "scripts", "policies", "backup.sh", "package.json", "package-lock.json", "tsconfig.json", "Dockerfile", "docker-compose.yml", "eslint.config.js")
+if (-not (Test-Path -LiteralPath ".dockerignore" -PathType Leaf)) {
+    throw ".dockerignore is required to exclude sensitive files from the build context."
+}
+$items = @("src", "scripts", "policies", "backup.sh", "package.json", "package-lock.json", "tsconfig.json", "Dockerfile", ".dockerignore", "docker-compose.yml", "eslint.config.js")
 
 Write-Host "==> Syncing project files to $Remote..."
 foreach ($item in $items) {
