@@ -39,6 +39,11 @@ export interface CommandContext {
    */
   followUp: (text: string, components?: unknown[]) => Promise<void>;
   /**
+   * Reply (or edit the deferred reply) with file attachments. Optional: platforms
+   * without attachment support omit it and callers fall back to text.
+   */
+  replyWithFiles?: (text: string, files: Array<{ name: string; data: Buffer }>) => Promise<void>;
+  /**
    * Start a thread off the current reply so all follow-up work (issue
    * updates, PR notifications, revision results) can be grouped together.
    * Returns the new thread's channel id, or `undefined` if threads are not

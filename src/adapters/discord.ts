@@ -98,6 +98,14 @@ function buildContext(interaction: ChatInputCommandInteraction, overrides?: { ta
     followUp: async (text: string, components?: unknown[]) => {
       await interaction.followUp({ content: text, components: (components ?? []) as never });
     },
+    replyWithFiles: async (text: string, files: Array<{ name: string; data: Buffer }>) => {
+      const payload = { content: text, files: files.map((f) => new AttachmentBuilder(f.data, { name: f.name })) };
+      if (deferred) {
+        await interaction.editReply(payload);
+      } else {
+        await interaction.reply(payload);
+      }
+    },
     startThread: async (name: string) => {
       try {
         // The reply message is the natural anchor for the thread, so callers

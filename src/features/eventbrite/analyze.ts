@@ -69,7 +69,8 @@ Directory tree:
   cheaply (\`glob('events/*/_meta.json')\`).
 
 - **event.json**: Raw Eventbrite event blob with expansions. Notable fields:
-  \`id\`, \`name.text\`, \`start.utc\`, \`end.utc\`, \`url\`, \`venue\` (when
+  \`id\`, \`name.text\`, \`start.utc\`, \`start.local\`, \`start.timezone\`,
+  \`end.utc\`, \`url\`, \`series_id\`, \`is_series\`, \`venue\` (when
   expanded), \`organizer\`, \`ticket_classes\` (with \`quantity_sold\`,
   \`quantity_total\`, \`cost.major_value\`), \`logo.url\` (event banner),
   \`category\` and \`subcategory\`, \`music_properties\` (door_time,
@@ -173,8 +174,30 @@ Directory tree:
     - \`attendees\`: list of attendee IDs in this order
     - \`time_remaining\`, \`created\`, \`changed\`.
 
-- **ticket_classes.json**: Array of ticket-type definitions with \`id\`, names, prices
-  (\`cost.display\`, \`cost.major_value\`), \`quantity_total\`, \`quantity_sold\`.
+- **ticket_classes.json**: \`{ pagination, ticket_classes: [...] }\`. Each class has \`id\`, \`name\`,
+  price (\`cost.display\`, \`cost.major_value\`), \`free\`, \`donation\`, \`hidden\`,
+  \`quantity_total\`, \`quantity_sold\`, \`sales_end\`. Each date of a series carries the
+  **full** set of classes; tiers a date doesn't sell are kept as hidden placeholders
+  with tiny capacity and 0 sold. Ignore hidden zero-sale classes when describing
+  what a date offers (\`series_overview\` does this for you).
+
+## Multi-date runs (Eventbrite series)
+
+A concert run with several dates is an Eventbrite **series**: one archived event per
+date, all sharing \`series_id\` and usually the **same name, summary, and venue**. The
+series parent itself is not archived. For example, the July 2026 Shakespeare run was
+a free Thursday show and a paid Saturday show under one identical name. Dates are
+told apart only by \`start\`.
+
+- Call \`series_overview(event_id)\` first for any event with a \`series_id\` (or when
+  \`events_matching(name)\` returns more than one date). Report every number per date,
+  labelled with its local weekday and date (e.g. "Thu Jul 16"), plus a combined total
+  only when useful.
+- Never silently pick one date (e.g. "the main show" or "the larger one"). If the
+  question doesn't say which date, answer for each date and say which is which.
+- Each child's \`traffic_conversion.json\` holds its own copy of the series page views,
+  pulled at different times. Count series page views once (\`series_traffic_totals\`),
+  never summed across dates.
 
 - **reports/sales.json**: Aggregated revenue. Top-level summary has
   \`gross\`, \`net\`, \`fees\` (Eventbrite's nested money format). Per-ticket
@@ -199,8 +222,15 @@ Directory tree:
 
 - All money values are returned as **strings** in Eventbrite's "major_value"
   field (e.g. \`"42.50"\`). Cast with \`Decimal\` or \`float\` as needed.
+- Attendee \`costs.gross\` includes fees (a $10 ticket shows ~$12.51 gross).
+  Use \`costs.base_price\` for ticket price / face value and report fees separately.
+- Classify free vs paid by the **ticket class** (\`free\`/\`donation\` flags), not by
+  what was paid: $0 comps on a paid class are paid-tier comps, not free tickets.
 - Timestamps are ISO 8601 in UTC ("Z" suffix). Use \`datetime.fromisoformat\`
-  (Python 3.11+) which handles the "Z".
+  (Python 3.11+) which handles the "Z". **Report dates and times in the event's
+  local timezone** (\`start.timezone\`, Pacific for us), never UTC: an evening show
+  on Jul 16 local is Jul 17 in UTC. \`to_local\`, \`local_start\`, and \`event_label\`
+  do this.
 - A frozen event (\`_meta.frozen == true\`) means data is immutable; safe to
   cache aggressively.
 
@@ -455,11 +485,41 @@ Default analysis behavior for active/upcoming events:
 - Compare current events to historical baselines at the same t-minus point, not only against final totals.
 - Split free, paid, reserved, donation, and ADA tickets before drawing conclusions.
 - For Eventbrite series, use series-level page views for reach and child event orders/tickets for conversion.
+- For multi-date runs, start with \`series_overview\` and keep every figure per date (see "Multi-date runs").
 - Decompose performance into reach/page views, order conversion, and ticket conversion.
 - Treat paid-ticket curves as more backloaded than free-ticket curves; paid shortfalls around 4 weeks out are softer warnings than free-ticket shortfalls.
+- A live event's current count is **not** its final count. \`registration_curve\` returns \`final: None\`
+  and \`future: True\` marks until the event ends; never read a curve that stops at the snapshot as
+  "flattened". Project from recent pace (\`registrations_by_period\`) times the time remaining, and
+  check the projection is consistent with that pace before answering. Also check \`sales_end\` and
+  remaining capacity on each tier, since a sold-out or closed tier stops growing for that reason.
+- Active-status counts use each ticket's current status, so historical counts at a past cutoff
+  exclude tickets that were later cancelled.
+
+Standard charts (use these instead of writing matplotlib, so the same question gives the same chart).
+Each saves a PNG in cwd and returns the numbers it plotted; quote those numbers so the text matches the chart.
+Keep the defaults unless the user asks otherwise. Only hand-write a chart when no standard chart fits.
+\`concerts\`/\`spec\` take name fragments (e.g. \`"origins"\`) or event ids and resolve to whole concerts, but charts and
+projections show each date of a multi-date run separately, measured from that date's own start.
+- **Sales pace / velocity / "compare to previous concerts at the same point in time"** →
+  \`chart_sales_pace(concerts, buckets=("all", "paid"), days=60)\`, e.g.
+  \`chart_sales_pace(["origins", "shakespeare", "symphonic fantasia", "tchaik"])\`. Quote \`at_reference\` and
+  \`velocity_7d_at_reference\` from its \`panels\`.
+- **Projection / "will we hit the target" / "when will it sell out"** → \`chart_sales_projection(spec)\`.
+  Fixed ramp-percentage method: comparables default to the 3 most recent ended concerts with 500+ tickets
+  (\`default_comparables\`), free and paid projected separately, band = min..max across comparables, capped at
+  capacity. Never invent a different projection method; if the user wants other comparables, pass \`comparables=\`.
+- **Daily sales / sales per day by ticket type** → \`chart_daily_sales(spec, days=30)\`.
+- **Sources / affiliate links / referral codes / "where are sales coming from"** → \`chart_sources(spec)\`
+  (top 10 codes by bucket, plus last 7 days vs the 7 before).
+- **Check-in timing / early vs on time vs late** → \`chart_checkin_timing(concerts)\`
+  (early = >15 min before start, on time = 15 min before to 5 min after, late = >5 min after).
+- **Repeat customers / returning audience** → \`chart_repeat_customers()\` (matched by email; counts only).
+- **General "how are sales going" update** → \`sales_report(spec)\`, which runs the fixed set above and returns a
+  ready summary. (Users can also run this directly with \`/sales-report\`.)
 
 Useful helper imports:
-\`from eventbrite_kernels import event_ids, meta, event, active_attendees, ticket_bucket_summary, registration_curve, traffic_totals, series_children, series_traffic_totals, tminus_days, cutoff_at_tminus\`
+\`from eventbrite_kernels import event_ids, meta, event, events_matching, series_overview, concert, default_comparables, sales_pace, chart_sales_pace, sales_projection, chart_sales_projection, daily_sales, chart_daily_sales, source_breakdown, chart_sources, checkin_timing, chart_checkin_timing, repeat_customers, chart_repeat_customers, sales_report, active_attendees, ticket_classes, ticket_bucket_summary, registration_curve, registrations_by_period, traffic_totals, series_children, series_traffic_totals, tminus_days, cutoff_at_tminus, snapshot_time, to_local, local_start, event_label\`
 
 Be concise. Don't print enormous dataframes; aggregate first. For raw data
 the user can take away, write a CSV file to the current directory rather
@@ -470,7 +530,7 @@ diagram.** Files written to cwd are auto-attached to the reply.
 ${SCHEMA_DOC}`;
 }
 
-async function refreshActiveEventSnapshotsForAnalysis(): Promise<string | null> {
+export async function refreshActiveEventSnapshotsForAnalysis(): Promise<string | null> {
   try {
     const activeEvents = await listActiveEvents();
     if (activeEvents.length === 0) return null;
