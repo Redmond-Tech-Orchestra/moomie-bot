@@ -5,7 +5,6 @@ import {
   getEventByChannelId,
   getEventById,
   createEvent,
-  confirmEvent,
   archiveEvent,
   updateEvent,
   getAllEvents,
@@ -27,43 +26,6 @@ import { loadPrompt } from '../../prompts/load-prompt.js';
 import { createLogger } from '../../logger.js';
 
 const log = createLogger('Tracker');
-
-/**
- * Register a reaction listener that confirms events when ✅ is added
- * to a bot confirmation message in a Performances channel.
- */
-export function registerEventConfirmationListener(client: Client): void {
-  client.on('messageReactionAdd', async (reaction, user) => {
-    if (user.bot) return;
-    if (reaction.partial) {
-      try { await reaction.fetch(); } catch { return; }
-    }
-    if (reaction.message.partial) {
-      try { await reaction.message.fetch(); } catch { return; }
-    }
-
-    if (reaction.emoji.name !== '✅') return;
-
-    const message = reaction.message;
-    if (message.author?.id !== client.user?.id) return;
-
-    // Only handle messages in Performances category channels
-    const channel = message.channel;
-    if (!('parentId' in channel) || channel.parentId !== PERFORMANCES_CATEGORY_ID) return;
-
-    const event = getEventByChannelId(channel.id);
-    if (!event || event.confirmed) return;
-
-    confirmEvent(event.id);
-    log.info(`Event confirmed via reaction: ${event.name} (id=${event.id})`);
-
-    try {
-      await (channel as TextChannel).send(
-        `✅ **${event.name}** confirmed! I'll keep an eye on action items for this event.`
-      );
-    } catch { /* best effort */ }
-  });
-}
 
 /**
  * Run on startup: sync all channels in the Performances category to the events table.
@@ -230,7 +192,7 @@ async function syncPerformanceChannel(channel: TextChannel, logNew: boolean = fa
       channel_name: channel.name,
       confirmed: false,
     });
-    await askForConfirmation(channel, parsed);
+    await askForConfirmation(channel, parsed, newId);
     attributeOrphansToEvent(newId).catch(() => {});
     return true;
   }
@@ -245,7 +207,7 @@ async function syncPerformanceChannel(channel: TextChannel, logNew: boolean = fa
     confirmed: false,
   });
 
-  await askForConfirmation(channel, parsed);
+  await askForConfirmation(channel, parsed, eventId);
   attributeOrphansToEvent(eventId).catch(() => {});
   if (logNew) log.info(`New event detected: ${parsed.name} (${date})`);
   return true;
@@ -321,47 +283,25 @@ function displayNameFromChannel(channelName: string): string {
 }
 
 /**
- * Post a confirmation message in the channel asking about event details.
+ * Ask in one line whether the event was read correctly. Replies go to chat,
+ * which can confirm or correct the event by its ID.
  */
-async function askForConfirmation(channel: TextChannel, parsed: ReturnType<typeof parseChannelName> & {}): Promise<void> {
+async function askForConfirmation(channel: TextChannel, parsed: ReturnType<typeof parseChannelName> & {}, eventId: number): Promise<void> {
+  let question: string;
+  if (parsed.ambiguous) {
+    question = `New channel #${parsed.raw}: what's the event name and date? Reply to this message and I'll set it up. (event #${eventId})`;
+  } else if (parsed.days.length === 0) {
+    question = `New channel #${parsed.raw}: is this **${parsed.name}**, date not set yet? Reply to this message with the date when you know it. (event #${eventId})`;
+  } else {
+    const { date, end_date } = computeEventDates(parsed);
+    const dateStr = end_date
+      ? `${formatDisplayDate(date)} to ${formatDisplayDate(end_date)}`
+      : formatDisplayDate(date);
+    question = `New channel #${parsed.raw}: is this **${parsed.name}** on ${dateStr}? Reply to this message with yes, or with the right name and date. (event #${eventId})`;
+  }
+
   try {
-    if (parsed.ambiguous) {
-      await channel.send(
-        `📅 **New performance channel detected!**\n\n` +
-        `I see: #${parsed.raw}\n` +
-        `I couldn't figure out the dates from the channel name.\n\n` +
-        `Can someone tell me:\n` +
-        `• Event name?\n` +
-        `• Date(s)? (e.g. "Jul 16 and Jul 18" or "Jul 16-18")`
-      );
-      return;
-    }
-
-    if (parsed.days.length === 0) {
-      await channel.send(
-        `📅 **New performance channel detected!**\n\n` +
-        `I see: #${parsed.raw}\n` +
-        `Looks like **${parsed.name}** — no specific date yet.\n\n` +
-        `When you know the date, rename the channel (e.g. \`11-6-${parsed.name}\`) and I'll pick it up.\n` +
-        `Or tell me here and react ✅ to confirm.`
-      );
-      return;
-    }
-
-  const { date, end_date } = computeEventDates(parsed);
-  const dateStr = end_date
-    ? `**${formatDisplayDate(date)}–${formatDisplayDate(end_date)}** (multi-day event)`
-    : `**${formatDisplayDate(date)}**`;
-
-  await channel.send(
-    `📅 **New performance channel detected!**\n\n` +
-    `I see: #${parsed.raw}\n` +
-    `My best guess: **${parsed.name}** on ${dateStr}\n\n` +
-    `Is this right? Reply with corrections if not:\n` +
-    `• Event name?\n` +
-    `• Date(s)? (e.g. "Jul 16 and Jul 18" or "Jul 16-18")\n\n` +
-    `React ✅ to confirm and I'll start tracking action items for it.`
-  );
+    await channel.send(question);
   } catch (err) {
     log.error(`Could not send confirmation to #${channel.name}:`, err);
   }

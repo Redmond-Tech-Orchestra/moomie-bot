@@ -1,5 +1,5 @@
 import type { CommandContext } from '../../types.js';
-import { getActiveEvents, getItemsForEvent, getOrphanItems, type TrackerEvent, type TrackerItem } from './store.js';
+import { getActiveEvents, getItemsForEvent, getOrphanItems, isClosedItemStatus, type TrackerEvent, type TrackerItem } from './store.js';
 import { buildBoardActionRows } from './board-interactions.js';
 import { chunkText, DISCORD_CHUNK_MAX } from '../../adapters/chunk.js';
 import { TRACKER_SWIMLANE_DATE } from '../../config.js';
@@ -29,7 +29,7 @@ export async function execute(ctx: CommandContext, args: string): Promise<void> 
       await ctx.reply('Event not found.');
       return;
     }
-    const items = getItemsForEvent(event.id).filter((i) => i.status !== 'done');
+    const items = getItemsForEvent(event.id).filter((i) => !isClosedItemStatus(i.status));
     const { components, footer } = buildActionRow(items);
     await sendChunked(ctx, formatEventBoard(event) + footer, { defer: false, components });
     return;
@@ -43,7 +43,7 @@ export async function execute(ctx: CommandContext, args: string): Promise<void> 
 async function sendUnconsolidatedBoard(ctx: CommandContext, events: TrackerEvent[]): Promise<void> {
   let sentAny = false;
 
-  const orgItems = getOrphanItems().filter((i) => i.status !== 'done');
+  const orgItems = getOrphanItems().filter((i) => !isClosedItemStatus(i.status));
   if (orgItems.length > 0) {
     const { components, footer } = buildActionRow(orgItems);
     await sendChunked(ctx, '📋 **MOO Action Board**\n\n' + formatOrgBoard() + footer, { defer: true, components });
@@ -51,7 +51,7 @@ async function sendUnconsolidatedBoard(ctx: CommandContext, events: TrackerEvent
   }
 
   for (const event of events) {
-    const items = getItemsForEvent(event.id).filter((i) => i.status !== 'done');
+    const items = getItemsForEvent(event.id).filter((i) => !isClosedItemStatus(i.status));
     if (items.length === 0) continue;
     const { components, footer } = buildActionRow(items);
     await sendChunked(ctx, formatEventBoard(event) + footer, {
@@ -81,7 +81,7 @@ async function sendUnconsolidatedBoard(ctx: CommandContext, events: TrackerEvent
 function buildActionRow(
   items: TrackerItem[],
 ): { components: unknown[]; footer: string } {
-  const open = items.filter((i) => i.status !== 'done');
+  const open = items.filter((i) => !isClosedItemStatus(i.status));
   if (open.length === 0) return { components: [], footer: '' };
 
   // Numerical (id ASC) order — consistent across all board paths.
@@ -154,7 +154,7 @@ function formatOrgBoard(): string {
 }
 
 function formatEventBoard(event: TrackerEvent): string {
-  const items = getItemsForEvent(event.id).filter((i) => i.status !== 'done');
+  const items = getItemsForEvent(event.id).filter((i) => !isClosedItemStatus(i.status));
   const heading = event.date && event.date !== TRACKER_SWIMLANE_DATE
     ? `## 🎵 ${event.name} (${formatDate(event.date)}) — ${formatTMinus(event.date)}\n`
     : `## ${formatSwimlaneEmoji(event)} ${event.name}\n`;

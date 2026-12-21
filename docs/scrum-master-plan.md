@@ -129,30 +129,24 @@ Moomie listens to all messages and surfaces action items **only when it detects 
 2. **Trigger**: When a channel goes **quiet for 10 minutes** after a burst of **5+ non-bot messages**, the batch is sent to Gemini
 3. **Classify**: Gemini determines if there are commitments, decisions, or follow-ups worth tracking
 4. **De-dupe**: Check extracted items against existing tracker (see [Item De-duplication](#item-de-duplication) below). Already-tracked items are silently dropped; near-matches are flagged.
-5. **Surface (only if actionable)**: Moomie posts a brief message in the channel with what it found **and any clarifying questions**:
+5. **Track and report (only if actionable)**: Moomie saves the items right away (no approval step) and posts a short note with the item IDs. When an item has a clear owner and source message, the note goes in a thread on that message and mentions the owner; otherwise it goes in the channel:
    ```
-   📋 I noticed some action items from this conversation:
-
-   1. @rachel — ask Joshua about November dates (for which event?)
-   2. Catering for 7/16 — needs planning (owner: @jada? or unassigned?)
-   3. Peter — group strings first week of May ✓ (→ Shakespeare)
-
-   Questions:
-   • #1: Is this for a fall concert or something else?
-   • #2: Jada, is this yours?
-
-   Reply to confirm/correct, or react ❌ to dismiss all.
+   Tracking #231 Ask Joshua about November dates, @rachel. Is this for the fall concert?
+   Already tracking this as #77: Reach out to MSR contacts for a conference room.
+   Closed #36: Chat with the strings section about sectional preference.
    ```
-5. **If nothing actionable** → Moomie says nothing. No one knows it processed anything.
+6. **If nothing actionable** → Moomie says nothing. No one knows it processed anything.
 
-### On Confirmation
+### Corrections
 
-Moomie waits for replies to resolve ambiguity before committing items to the tracker:
+Nothing waits for a reaction. People correct Moomie in plain language by replying to the note:
 
-- **Direct reply** → Moomie updates the item (e.g. "1 is for the fall concert", "2 yes that's me")
-- **✅ reaction on Moomie's message** → all items confirmed as-is, questions treated as "best guess is fine"
-- **❌ reaction** → dismissed, nothing tracked
-- **No response after 24 hours** → items with no ambiguity are auto-tracked; ambiguous items are dropped with a quiet note: "I wasn't sure about #1 and #2, so I didn't track them. Use `/track` if needed."
+- "1 is for the fall concert", "that's Jada's" → chat updates the item
+- "that's not a task", "that's a dupe" → the item is dismissed (hidden from the board, kept for history)
+- "that's not #77, track it" → chat creates the item the duplicate check skipped
+- Items Moomie wasn't sure about are still tracked; the clarifying question appears next to them so a reply can fix them
+
+In tracking threads Moomie only answers replies and @mentions, so people can discuss the task there without her chiming in.
 
 ### What Counts as Ambiguous
 
@@ -249,12 +243,11 @@ Gemini looks for phrases that indicate a tracked item is resolved:
 1. When a burst is processed, Gemini receives both the conversation AND the list of open items for relevant events
 2. Gemini returns `completions[]` alongside new `items[]`
 3. For each completion, Moomie fuzzy-matches against open tracker items (same event + similar description + matching owner)
-4. **Confident matches** → auto-marked as done, brief confirmation posted:
+4. **Matches** → auto-marked as done and reported in the tracking note (in a thread on the message that said it was done, when there is one):
    ```
-   ✅ Marked done: "Ask Joshua about November dates" (@rachel)
-   Evidence: "Joshua confirmed Nov 12 works" (just now in #concert-venue)
+   Closed #36: Ask Joshua about November dates.
    ```
-5. **Uncertain matches** → Moomie asks: "Did this resolve 'Ask Joshua about dates'? ✅/❌"
+   A wrong match is fixed by replying ("#36 isn't done yet").
 
 ### System Prompt Addition
 
@@ -565,7 +558,7 @@ This keeps the prompts as the **single source of truth** for extraction logic �
 ## Open Questions
 
 1. ~~**Concert channel naming**~~ — Resolved: auto-detect from Performances category, parse date from channel name, confirm in-channel before committing
-2. ~~**Commitment extraction confidence**~~ — Resolved: Moomie asks clarifying questions for ambiguous items, auto-tracks confident ones after ✅ or 24hr timeout
+2. ~~**Commitment extraction confidence**~~ — Resolved: Moomie tracks items immediately and asks clarifying questions next to ambiguous ones; corrections come by reply
 3. **Archive trigger** — when a channel moves to Archived category, auto-mark event + items as done?
 5. **Future events mentioned in chat** — if someone mentions "November concert" but no channel exists yet, should Moomie flag it as "planned but not yet created"?
 

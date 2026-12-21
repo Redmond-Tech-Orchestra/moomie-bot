@@ -78,8 +78,9 @@ export const EVENTBRITE_DATA_DIR = process.env.EVENTBRITE_DATA_DIR || './data/ev
 // its own API key in env (OPENAI_API_KEY / GEMINI_API_KEY).
 export const LLM_PROVIDER = (process.env.LLM_PROVIDER || 'openai').toLowerCase();
 
-// Role → model mapping per provider. Roles: chat (cheap/fast), extract
-// (nuanced), dedup (cheap/fast). Override any value via env.
+// Role → model mapping per provider. Roles: chat (fast, tool use), extract
+// (nuanced; also Eventbrite analysis), dedup (small judgment calls). Override
+// any value via env.
 export type LlmRole = 'chat' | 'extract' | 'dedup';
 
 const MODELS: Record<string, Record<LlmRole, string>> = {
@@ -89,9 +90,9 @@ const MODELS: Record<string, Record<LlmRole, string>> = {
     dedup: process.env.MODEL_DEDUP || 'gemini-flash-latest',
   },
   openai: {
-    chat: process.env.OPENAI_MODEL_CHAT || 'gpt-5.4-mini',
-    extract: process.env.OPENAI_MODEL_EXTRACT || 'gpt-5.5',
-    dedup: process.env.OPENAI_MODEL_DEDUP || 'gpt-5.4-mini',
+    chat: process.env.OPENAI_MODEL_CHAT || 'gpt-6.1-terra',
+    extract: process.env.OPENAI_MODEL_EXTRACT || 'gpt-6.2-sol',
+    dedup: process.env.OPENAI_MODEL_DEDUP || 'gpt-6.1-terra',
   },
 };
 
