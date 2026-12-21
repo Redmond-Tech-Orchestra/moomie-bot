@@ -58,6 +58,7 @@ async function shutdown(signal: string) {
 process.on('SIGINT', () => { void shutdown('SIGINT'); });
 process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
 process.on('SIGUSR1', () => {
-  const { drained } = forceResetQueue();
-  console.log(`[Admin] SIGUSR1 received — queue reset, ${drained} job(s) drained`);
+  const { drained, pauseReason } = forceResetQueue();
+  if (pauseReason) console.warn(`[Admin] Queue reset refused: ${pauseReason}`);
+  else console.log(`[Admin] SIGUSR1 received: ${drained} waiting job(s) drained`);
 });

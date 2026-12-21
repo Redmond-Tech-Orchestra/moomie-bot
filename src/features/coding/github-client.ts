@@ -22,6 +22,15 @@ export function getOctokit(): Octokit {
     octokitInstance = new Octokit({
       authStrategy: createAppAuth,
       auth: creds,
+      request: {
+        // Bound installation authentication as well as requests carrying a job signal.
+        fetch: (input: Parameters<typeof fetch>[0], init?: RequestInit) => fetch(input, {
+          ...init,
+          signal: init?.signal
+            ? AbortSignal.any([init.signal, AbortSignal.timeout(60_000)])
+            : AbortSignal.timeout(60_000),
+        }),
+      },
     });
   }
   return octokitInstance;
@@ -31,9 +40,11 @@ export function getOctokit(): Octokit {
  * Generate a short-lived installation access token for git operations.
  * Tokens expire after ~1 hour.
  */
-export async function getInstallationToken(): Promise<string> {
+export async function getInstallationToken(signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   const octokit = getOctokit();
   const auth = await octokit.auth({ type: 'installation' }) as InstallationAccessTokenAuthentication;
+  signal?.throwIfAborted();
   return auth.token;
 }
 
@@ -79,10 +90,10 @@ interface PullRequestInfo {
 }
 
 /** Fetch metadata for a PR. Returns undefined if not found. */
-export async function getPullRequest(repo: string, prNumber: number): Promise<PullRequestInfo | undefined> {
+export async function getPullRequest(repo: string, prNumber: number, signal?: AbortSignal): Promise<PullRequestInfo | undefined> {
   const octokit = getOctokit();
   try {
-    const { data } = await octokit.pulls.get({ owner: GITHUB_OWNER, repo, pull_number: prNumber });
+    const { data } = await octokit.pulls.get({ owner: GITHUB_OWNER, repo, pull_number: prNumber, request: { signal } });
     return {
       number: data.number,
       title: data.title,
@@ -94,6 +105,7 @@ export async function getPullRequest(repo: string, prNumber: number): Promise<Pu
       state: data.state as 'open' | 'closed',
     };
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   }
 }

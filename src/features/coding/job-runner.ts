@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getOctokit, getInstallationToken, getPullRequest } from './github-client.js';
@@ -17,16 +16,19 @@ import {
 import { getTrackedIssue, untrackIssue, getTrackedPR, untrackPR } from './issue-tracker.js';
 import { notifyOnRevisionComplete } from './revision-notifier.js';
 import { resolveActivity } from '../../adapters/index.js';
-import type { ActivityTarget } from '../../adapters/index.js';
+import type { ActivitySession, ActivityTarget } from '../../adapters/index.js';
 import { AGENT_WORKSPACE, GITHUB_OWNER, GITHUB_REPO } from '../../config.js';
 import { createLogger } from '../../logger.js';
-import { withActiveWorkspace } from './storage-maintenance.js';
+import { holdActiveWorkspace } from './storage-maintenance.js';
+import { runWithJobDeadline } from './job-deadline.js';
+import { CodingProcessTimeout, runManagedProcess, UnconfirmedProcessExit } from './managed-process.js';
 
 const log = createLogger('JobRunner');
 
 const WORKSPACE_DIR = path.resolve(AGENT_WORKSPACE);
 const MAX_QUEUE_SIZE = 5;
 const JOB_TIMEOUT_MS = 35 * 60 * 1000; // 35 min (slightly above the coding agent's 30 min hard cap)
+const WORKSPACE_RECOVERY_MS = 60 * 1000;
 const JOB_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour — discard queued jobs older than this
 const MAX_ATTEMPTS = 3; // give up resuming a job after this many interrupted runs
 
@@ -85,6 +87,7 @@ type QueuedJob = NewTaskJob | RevisionTaskJob;
 const queue: QueuedJob[] = [];
 let running = false;
 let currentJobStart: number | null = null;
+let pauseReason: string | null = null;
 let warmupDone = false;
 let warmupPromise: Promise<void> | null = null;
 
@@ -118,11 +121,12 @@ function jobRepo(job: QueuedJob): string {
 }
 
 async function processQueue(): Promise<void> {
-  if (running || queue.length === 0) return;
+  if (running || pauseReason || queue.length === 0) return;
   // Drain mode: leave queued jobs in place; they'll resume after the next start.
   if (draining) return;
   // Wait for warmup to finish before processing jobs
   if (!warmupDone && warmupPromise) await warmupPromise;
+  if (running || pauseReason || draining) return;
 
   // Discard stale jobs that have been waiting too long
   while (queue.length > 0 && Date.now() - queue[0].enqueuedAt > JOB_MAX_AGE_MS) {
@@ -135,62 +139,138 @@ async function processQueue(): Promise<void> {
   }
 
   if (queue.length === 0) return;
-  // Re-check drain after the warmup await above (it may have flipped meanwhile).
-  if (draining) return;
   running = true;
   currentJobStart = Date.now();
 
   const job = queue.shift()!;
-  markRunning(job.dbId);
+  const repoDir = getRepoDir(jobRepo(job));
+  const releaseWorkspace = holdActiveWorkspace(repoDir);
+  const activity: JobActivity = { terminalStarted: false };
   let timedOut = false;
-
-  // Hard timeout: race against the job execution
-  const timeoutPromise = new Promise<OrchestratorResult>((resolve) => {
-    setTimeout(() => {
-      timedOut = true;
-      log.error(`Job ${jobLabel(job)} timed out after ${JOB_TIMEOUT_MS / 60000}min`);
-      resolve({ success: false, error: 'Job timed out and was force-cleared.' });
-    }, JOB_TIMEOUT_MS);
-  });
+  let blocked = false;
+  const label = `${jobLabel(job)} (job ID ${job.dbId})`;
 
   try {
-    const repoDir = getRepoDir(jobRepo(job));
-    const work = withActiveWorkspace(repoDir, () => job.kind === 'new'
-      ? executeTask(job.options)
-      : executeRevision(job.options));
-    const result = await Promise.race([work, timeoutPromise]);
+    markRunning(job.dbId);
+    const outcome = await runWithJobDeadline({
+      timeoutMs: JOB_TIMEOUT_MS,
+      stopGraceMs: WORKSPACE_RECOVERY_MS,
+      work: (signal) => job.kind === 'new'
+        ? executeTask(job.options, signal, activity)
+        : executeRevision(job.options, signal, activity),
+      onTimeout(reason) {
+        timedOut = true;
+        pauseReason = `Waiting for ${label} to stop and its workspace to be restored.`;
+        log.error(`${label}: ${reason}`);
+        const error = `${reason} Any changes already pushed may still exist.`;
+        markFailed(job.dbId, { error });
+        const deliveredToUser = reportFailure(activity, error);
+        job.resolve({ success: false, error, deliveredToUser });
+      },
+      onSlowStop() {
+        log.error(`Queue paused: ${pauseReason}`);
+      },
+      recoverWorkspace: () => restoreWorkspace(repoDir),
+    });
+    if (outcome.timedOut) {
+      log.info(`Workspace restored after timeout for ${label}.`);
+      return;
+    }
+    const { result } = outcome;
     if (result.success) markDone(job.dbId, result);
     else markFailed(job.dbId, result);
     job.resolve(result);
   } catch (err) {
-    markFailed(job.dbId, { error: String(err) });
+    if (err instanceof UnconfirmedProcessExit) {
+      blocked = true;
+      pauseReason = `Workspace safety could not be verified for ${label}. Operator recovery required.`;
+      log.error(`Queue paused: ${pauseReason}`, err);
+      if (!timedOut) {
+        const error = 'Could not verify coding process shutdown. The queue is paused for recovery.';
+        markFailed(job.dbId, { error });
+        job.resolve({ success: false, error, deliveredToUser: reportFailure(activity, error) });
+        return;
+      }
+    } else if (timedOut) {
+      log.error(`Failed to finish recording timeout for ${label}:`, err);
+    }
+    if (!timedOut) markFailed(job.dbId, { error: String(err) });
+    // Nothing happens if the timeout already resolved the caller's promise.
     job.reject(err instanceof Error ? err : new Error(String(err)));
   } finally {
     const atts = jobAttachments(job);
     if (atts?.length) deleteUploads(atts);
-    running = false;
-    currentJobStart = null;
-    // If timed out, reset the workspace to prevent stale state for next job
-    if (timedOut) {
-      try {
-        const repoDir = getRepoDir(jobRepo(job));
-        git(['checkout', 'main'], repoDir);
-        git(['reset', '--hard', 'origin/main'], repoDir);
-      } catch { /* best effort */ }
+    if (!blocked) {
+      releaseWorkspace();
+      running = false;
+      currentJobStart = null;
+      pauseReason = null;
+      void processQueue();
     }
-    processQueue();
   }
+}
+
+interface JobActivity {
+  session?: ActivitySession;
+  terminalStarted: boolean;
+}
+
+function jobActivity(target: ActivityTarget | undefined, signal: AbortSignal, activity: JobActivity): ActivitySession {
+  const session = resolveActivity(target);
+  activity.session = session;
+  return {
+    get delivered() { return session.delivered; },
+    ack: () => session.ack(signal),
+    work: (progress) => { if (!signal.aborted) session.work(progress); },
+    done: (result) => {
+      signal.throwIfAborted();
+      activity.terminalStarted = true;
+      return session.done(result);
+    },
+    fail: (reason) => {
+      signal.throwIfAborted();
+      activity.terminalStarted = true;
+      return session.fail(reason);
+    },
+  };
+}
+
+function reportFailure(activity: JobActivity, reason: string): boolean {
+  const session = activity.session;
+  if (!session) return false;
+  if (activity.terminalStarted) return true;
+  if (!session.delivered) return false;
+  void session.fail(reason).catch((err) => log.error('Could not update the failed job status:', err));
+  return true;
 }
 
 // ─── Git Helpers ──────────────────────────────────────────────────────────────
 
-function git(args: string[], cwd: string, stdin?: string): string {
-  return execFileSync('git', args, {
-    cwd,
-    encoding: 'utf-8',
-    stdio: stdin ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
-    input: stdin,
-  }).trim();
+async function git(args: string[], cwd: string | undefined, signal: AbortSignal, options?: { input?: string; env?: NodeJS.ProcessEnv }): Promise<string> {
+  let stdout = '';
+  const code = await runManagedProcess('git', args, {
+    cwd, signal, ...options,
+    onStdout: (data) => { stdout += data; },
+  });
+  if (code !== 0) throw new Error(`git ${args[0]} failed (exit ${code}).`);
+  return stdout.trim();
+}
+
+function rethrowIfStopping(err: unknown, signal: AbortSignal): void {
+  if (err instanceof UnconfirmedProcessExit || err instanceof CodingProcessTimeout) throw err;
+  signal.throwIfAborted();
+}
+
+async function restoreWorkspace(repoDir: string): Promise<void> {
+  if (!fs.existsSync(repoDir)) return;
+  const signal = AbortSignal.timeout(WORKSPACE_RECOVERY_MS);
+  excludeMaintenanceMarker(repoDir);
+  await git(['checkout', '-f', '-B', 'main', 'origin/main'], repoDir, signal);
+  await git(['clean', '-fd'], repoDir, signal);
+  fs.rmSync(path.join(repoDir, '.github', 'issue-assets'), { recursive: true, force: true });
+  if (await git(['status', '--porcelain'], repoDir, signal)) {
+    throw new Error('The active checkout remains dirty after timeout cleanup.');
+  }
 }
 
 function getRepoDir(repo?: string): string {
@@ -198,16 +278,16 @@ function getRepoDir(repo?: string): string {
   return path.join(WORKSPACE_DIR, `${GITHUB_OWNER}--${repoSlug}`);
 }
 
-async function cloneOrPull(repo?: string): Promise<string> {
+async function cloneOrPull(repo: string | undefined, signal: AbortSignal): Promise<string> {
   const repoSlug = repo || GITHUB_REPO;
   const repoDir = getRepoDir(repoSlug);
-  const token = await getInstallationToken();
+  const token = await getInstallationToken(signal);
+  signal.throwIfAborted();
 
   if (!fs.existsSync(repoDir)) {
     fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
     const cloneUrl = `https://github.com/${GITHUB_OWNER}/${repoSlug}.git`;
-    execFileSync('git', ['clone', cloneUrl, repoDir], {
-      stdio: ['pipe', 'pipe', 'pipe'],
+    await git(['clone', cloneUrl, repoDir], undefined, signal, {
       env: {
         ...process.env,
         GIT_ASKPASS: 'echo',
@@ -217,23 +297,23 @@ async function cloneOrPull(repo?: string): Promise<string> {
       },
     });
     // Configure credential for future operations on this repo
-    git(['config', 'credential.helper', ''], repoDir);
-    git(['remote', 'set-url', 'origin', cloneUrl], repoDir);
+    await git(['config', 'credential.helper', ''], repoDir, signal);
+    await git(['remote', 'set-url', 'origin', cloneUrl], repoDir, signal);
     excludeMaintenanceMarker(repoDir);
   } else {
     excludeMaintenanceMarker(repoDir);
     // Set fresh token for pull
-    setGitToken(repoDir, token, repoSlug);
-    git(['checkout', 'main'], repoDir);
-    git(['reset', '--hard', 'origin/main'], repoDir);
-    git(['pull', '--rebase'], repoDir);
+    await setGitToken(repoDir, token, signal, repoSlug);
+    await git(['checkout', 'main'], repoDir, signal);
+    await git(['fetch', 'origin', 'main'], repoDir, signal);
+    await git(['reset', '--hard', 'origin/main'], repoDir, signal);
   }
 
   // Pre-install npm deps so the agent doesn't burn its idle-timeout on a cold
   // `npx tsc` install. Only runs when the repo has a package.json and there's
   // no node_modules yet — once populated, the agent can manage incremental
   // installs itself. Failures here are non-fatal: the agent can retry.
-  ensureNodeModules(repoDir);
+  await ensureNodeModules(repoDir, signal);
 
   return repoDir;
 }
@@ -256,7 +336,7 @@ function excludeMaintenanceMarker(repoDir: string): void {
   }
 }
 
-function ensureNodeModules(repoDir: string): void {
+async function ensureNodeModules(repoDir: string, signal: AbortSignal): Promise<void> {
   if (!fs.existsSync(path.join(repoDir, 'package.json'))) return;
   if (fs.existsSync(path.join(repoDir, 'node_modules'))) return;
 
@@ -268,38 +348,47 @@ function ensureNodeModules(repoDir: string): void {
   log.info(`Installing npm deps in ${path.basename(repoDir)} (npm ${npmArgs[0]})…`);
   const start = Date.now();
   try {
-    execFileSync('npm', npmArgs, {
+    const code = await runManagedProcess('npm', npmArgs, {
       cwd: repoDir,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      signal,
       env: { ...process.env, npm_config_progress: 'false' },
     });
+    if (code !== 0) throw new Error(`npm ${npmArgs[0]} exited with code ${code}.`);
     log.info(`npm ${npmArgs[0]} done in ${Math.round((Date.now() - start) / 1000)}s`);
   } catch (err) {
+    if (signal.aborted && !(err instanceof UnconfirmedProcessExit)) {
+      try {
+        await fs.promises.rm(path.join(repoDir, 'node_modules'), { recursive: true, force: true });
+      } catch (cleanupErr) {
+        throw new UnconfirmedProcessExit('Could not remove the interrupted dependency install.', { cause: cleanupErr });
+      }
+    }
+    rethrowIfStopping(err, signal);
     log.warn(`npm ${npmArgs[0]} failed in ${path.basename(repoDir)} (agent will retry if needed):`, err);
   }
 }
 
 /** Configure git credential for the repo so push/pull uses the given token. */
-function setGitToken(repoDir: string, token: string, repo?: string): void {
+async function setGitToken(repoDir: string, token: string, signal: AbortSignal, repo?: string): Promise<void> {
   const repoSlug = repo || GITHUB_REPO;
   const url = `https://x-access-token:${token}@github.com/${GITHUB_OWNER}/${repoSlug}.git`;
-  git(['remote', 'set-url', 'origin', url], repoDir);
+  await git(['remote', 'set-url', 'origin', url], repoDir, signal);
 }
 
-function cleanupLocalBranches(repoDir: string): void {
+async function cleanupLocalBranches(repoDir: string, signal: AbortSignal): Promise<void> {
   try {
     // Delete all local moomie/* branches except the current one
-    const branches = git(['branch', '--list', 'moomie/*'], repoDir);
+    const branches = await git(['branch', '--list', 'moomie/*'], repoDir, signal);
     for (const branch of branches.split('\n')) {
       const name = branch.replace(/^\*?\s*/, '').trim();
       if (name) {
-        try { git(['branch', '-D', name], repoDir); } catch { /* branch already gone */ }
+        try { await git(['branch', '-D', name], repoDir, signal); } catch (err) { rethrowIfStopping(err, signal); }
       }
     }
     // Prune remote tracking refs
-    git(['remote', 'prune', 'origin'], repoDir);
-  } catch {
-    // Non-critical
+    await git(['remote', 'prune', 'origin'], repoDir, signal);
+  } catch (err) {
+    rethrowIfStopping(err, signal);
   }
 }
 
@@ -307,16 +396,32 @@ function cleanupLocalBranches(repoDir: string): void {
 
 export function warmupRepo(): void {
   warmupPromise = (async () => {
+    const repoDir = getRepoDir();
+    const releaseWorkspace = holdActiveWorkspace(repoDir);
+    const signal = AbortSignal.timeout(JOB_TIMEOUT_MS);
+    const onTimeout = () => { pauseReason = 'Waiting for interrupted workspace warmup to stop.'; };
+    signal.addEventListener('abort', onTimeout, { once: true });
+    let blocked = false;
     try {
-      const repoDir = getRepoDir();
-      await withActiveWorkspace(repoDir, async () => {
-        await cloneOrPull();
-      });
-      cleanupLocalBranches(repoDir);
+      await cloneOrPull(undefined, signal);
+      await cleanupLocalBranches(repoDir, signal);
       log.info(`Repo ready at ${repoDir}`);
     } catch (err) {
-      log.error('Warmup failed (will retry on first job):', err);
+      try {
+        if (err instanceof UnconfirmedProcessExit) throw err;
+        if (signal.aborted) await restoreWorkspace(repoDir);
+        log.error('Warmup failed (will retry on first job):', err);
+      } catch (recoveryErr) {
+        blocked = true;
+        pauseReason = 'Workspace safety could not be verified after warmup. Operator recovery required.';
+        log.error(`Queue paused: ${pauseReason}`, recoveryErr);
+      }
     } finally {
+      signal.removeEventListener('abort', onTimeout);
+      if (!blocked) {
+        pauseReason = null;
+        releaseWorkspace();
+      }
       warmupDone = true;
     }
   })();
@@ -335,20 +440,21 @@ interface CodingTaskOptions {
   repo?: string;
 }
 
-export function getQueueStatus(): { running: boolean; queued: number; runningForMs: number | null; draining: boolean } {
+export function getQueueStatus(): { running: boolean; queued: number; runningForMs: number | null; draining: boolean; pauseReason: string | null } {
   return {
     running,
     queued: queue.length,
     runningForMs: currentJobStart ? Date.now() - currentJobStart : null,
     draining,
+    pauseReason,
   };
 }
 
 /**
- * Force-clear the running flag and drain the queue.
- * Use when the queue is stuck and no other fix works.
+ * Drain waiting jobs without unlocking a checkout used by an in-flight job.
  */
-export function forceResetQueue(): { drained: number } {
+export function forceResetQueue(): { drained: number; pauseReason: string | null } {
+  if (pauseReason) return { drained: 0, pauseReason };
   const drained = queue.length;
   for (const job of queue) {
     markFailed(job.dbId, { error: 'force-reset by admin' });
@@ -357,10 +463,8 @@ export function forceResetQueue(): { drained: number } {
     if (atts?.length) deleteUploads(atts);
   }
   queue.length = 0;
-  running = false;
-  currentJobStart = null;
   log.warn(`Queue force-reset. Drained ${drained} queued jobs.`);
-  return { drained };
+  return { drained, pauseReason: null };
 }
 
 export function runCodingTask(options: CodingTaskOptions): Promise<OrchestratorResult> {
@@ -476,7 +580,7 @@ export function recoverJobs(): void {
 
 // ─── Task Execution ───────────────────────────────────────────────────────────
 
-async function executeTask(options: CodingTaskOptions): Promise<OrchestratorResult> {
+async function executeTask(options: CodingTaskOptions, signal: AbortSignal, activity: JobActivity): Promise<OrchestratorResult> {
   const { task, title, issueNumber, requestedBy, attachments, repo } = options;
   const targetRepo = repo || GITHUB_REPO;
   const prTitle = title || task.split('\n')[0].slice(0, 80);
@@ -487,21 +591,24 @@ async function executeTask(options: CodingTaskOptions): Promise<OrchestratorResu
   // 1. Ensure repo is up to date
   let repoDir: string;
   try {
-    repoDir = await cloneOrPull(targetRepo);
+    repoDir = await cloneOrPull(targetRepo, signal);
   } catch (err) {
+    rethrowIfStopping(err, signal);
     return { success: false, error: `Failed to set up repo: ${err}` };
   }
 
   // 2. Create a feature branch
   const branchName = `moomie/${issueNumber || Date.now()}-${prTitle.slice(0, 30).replace(/[^a-z0-9]/gi, '-').toLowerCase()}`;
   try {
-    git(['checkout', '-b', branchName], repoDir);
-  } catch {
-    git(['checkout', branchName], repoDir);
-    git(['reset', '--hard', 'main'], repoDir);
+    await git(['checkout', '-b', branchName], repoDir, signal);
+  } catch (err) {
+    rethrowIfStopping(err, signal);
+    await git(['checkout', branchName], repoDir, signal);
+    await git(['reset', '--hard', 'main'], repoDir, signal);
   }
 
   // 2.5 Copy attachments into the workspace
+  signal.throwIfAborted();
   if (attachments && attachments.length > 0) {
     const destDir = path.join(repoDir, '.github', 'issue-assets');
     for (const fileName of attachments) {
@@ -517,8 +624,9 @@ async function executeTask(options: CodingTaskOptions): Promise<OrchestratorResu
   //    Discord channel, stream the agent's thinking into a single live message
   //    there (ack → work → done/fail). Untracked / non-Discord jobs get a no-op
   //    session and fall back to the webhook's completion notification.
-  const session = resolveActivity(issueTarget(issueNumber, targetRepo));
+  const session = jobActivity(issueTarget(issueNumber, targetRepo), signal, activity);
   await session.ack();
+  signal.throwIfAborted();
   // Once a live surface delivered the result, untrack so the webhook fallbacks
   // (`pull_request.opened`, label `.then`) don't post a duplicate completion.
   const settle = async (r: OrchestratorResult): Promise<OrchestratorResult> => {
@@ -532,15 +640,18 @@ async function executeTask(options: CodingTaskOptions): Promise<OrchestratorResu
       { prompt: task },
       repoDir,
       (p) => session.work(p),
+      signal,
     );
   } catch (err) {
-    git(['checkout', 'main'], repoDir);
+    rethrowIfStopping(err, signal);
+    await git(['checkout', 'main'], repoDir, signal);
     await session.fail(`Couldn't complete the task: ${err}.`);
     return settle({ success: false, error: `Agent failed: ${err}` });
   }
 
+  signal.throwIfAborted();
   if (!result.success) {
-    git(['checkout', 'main'], repoDir);
+    await git(['checkout', 'main'], repoDir, signal);
     await session.fail(`Couldn't complete the task: ${result.error || 'agent reported failure'}.`);
     return settle({ success: false, error: result.error || 'Agent reported failure.' });
   }
@@ -552,33 +663,39 @@ async function executeTask(options: CodingTaskOptions): Promise<OrchestratorResu
   }
 
   // 5. Check if there are actual changes
-  const status = git(['status', '--porcelain'], repoDir);
+  const status = await git(['status', '--porcelain'], repoDir, signal);
   if (!status) {
-    git(['checkout', 'main'], repoDir);
+    await git(['checkout', 'main'], repoDir, signal);
     await session.fail('Finished, but ended up making no changes.');
     return settle({ success: false, error: 'Agent finished but made no changes.' });
   }
 
   // 6. Commit and push
   try {
-    git(['add', '-A'], repoDir);
+    await git(['add', '-A'], repoDir, signal);
     const commitMsg = issueNumber
       ? `${prTitle}\n\nFixes #${issueNumber}\nRequested by ${requestedBy}`
       : `${prTitle}\n\nRequested by ${requestedBy}`;
     // Use -F - to pass commit message via stdin (avoids shell injection)
-    git(['commit', '-F', '-'], repoDir, commitMsg);
+    await git(['commit', '-F', '-'], repoDir, signal, { input: commitMsg });
     // Refresh token before push (installation tokens expire after ~1hr)
-    const pushToken = await getInstallationToken();
-    setGitToken(repoDir, pushToken, targetRepo);
-    git(['push', 'origin', branchName, '--force'], repoDir);
+    const pushToken = await getInstallationToken(signal);
+    await setGitToken(repoDir, pushToken, signal, targetRepo);
+    await git(['push', 'origin', branchName, '--force'], repoDir, signal);
   } catch (err) {
-    git(['checkout', 'main'], repoDir);
+    rethrowIfStopping(err, signal);
+    await git(['checkout', 'main'], repoDir, signal);
     await session.fail(`Made changes but couldn't push them: ${err}.`);
     return settle({ success: false, error: `Failed to push: ${err}` });
   }
 
   // 6. Open a PR
   try {
+    // The branch is already pushed. Finish local cleanup before opening the
+    // PR so the live status can untrack synchronously once GitHub responds.
+    await git(['checkout', 'main'], repoDir, signal);
+    try { await git(['branch', '-D', branchName], repoDir, signal); } catch (err) { rethrowIfStopping(err, signal); }
+    signal.throwIfAborted();
     const octokit = getOctokit();
     // Reference the issue instead of inlining the full task, which may
     // contain internal data (MCP URLs, channel IDs, investigation prompts).
@@ -606,7 +723,9 @@ async function executeTask(options: CodingTaskOptions): Promise<OrchestratorResu
       repo: targetRepo,
       head: `${GITHUB_OWNER}:${branchName}`,
       state: 'open',
+      request: { signal },
     });
+    signal.throwIfAborted();
     const pr = existing.data[0] ?? (await octokit.pulls.create({
       owner: GITHUB_OWNER,
       repo: targetRepo,
@@ -614,14 +733,13 @@ async function executeTask(options: CodingTaskOptions): Promise<OrchestratorResu
       body: prBody,
       head: branchName,
       base: 'main',
+      request: { signal },
     })).data;
     if (existing.data[0]) {
       log.info(`Reusing existing PR #${pr.number} for ${branchName} (recovered job).`);
     }
 
-    // 7. Cleanup: switch to main, delete local branch
-    git(['checkout', 'main'], repoDir);
-    try { git(['branch', '-D', branchName], repoDir); } catch { /* already gone */ }
+    signal.throwIfAborted();
 
     log.audit({
       type: 'coding',
@@ -651,7 +769,8 @@ async function executeTask(options: CodingTaskOptions): Promise<OrchestratorResu
       summary: result.summary,
     });
   } catch (err) {
-    git(['checkout', 'main'], repoDir);
+    rethrowIfStopping(err, signal);
+    await git(['checkout', 'main'], repoDir, signal);
     log.audit({
       type: 'coding',
       model: agent.name,
@@ -669,32 +788,35 @@ async function executeTask(options: CodingTaskOptions): Promise<OrchestratorResu
  * Apply user feedback to an existing PR. Checks out the PR's head branch,
  * runs the agent, force-pushes, and posts a status comment on the PR.
  */
-async function executeRevision(options: RevisionTaskOptions): Promise<OrchestratorResult> {
+async function executeRevision(options: RevisionTaskOptions, signal: AbortSignal, activity: JobActivity): Promise<OrchestratorResult> {
   const { repo, prNumber, feedback, requestedBy } = options;
   const agent = getAgent();
 
   log.info(`Revising ${repo}/PR${prNumber} via ${agent.name} (requested by ${requestedBy})`);
 
   // 1. Fetch PR metadata + verify it's a moomie PR on an open branch
-  const pr = await getPullRequest(repo, prNumber);
+  const pr = await getPullRequest(repo, prNumber, signal);
+  signal.throwIfAborted();
   if (!pr) return { success: false, error: `PR #${prNumber} not found.` };
   if (pr.state !== 'open') return { success: false, error: `PR #${prNumber} is ${pr.state}.` };
 
   // 2. Ensure repo is local
   let repoDir: string;
   try {
-    repoDir = await cloneOrPull(repo);
+    repoDir = await cloneOrPull(repo, signal);
   } catch (err) {
+    rethrowIfStopping(err, signal);
     return { success: false, error: `Failed to set up repo: ${err}` };
   }
 
   // 3. Check out the PR head branch (force-sync to remote)
   const branchName = pr.headRef;
   try {
-    git(['fetch', 'origin', branchName], repoDir);
-    git(['checkout', '-B', branchName, `origin/${branchName}`], repoDir);
+    await git(['fetch', 'origin', branchName], repoDir, signal);
+    await git(['checkout', '-B', branchName, `origin/${branchName}`], repoDir, signal);
   } catch (err) {
-    git(['checkout', 'main'], repoDir);
+    rethrowIfStopping(err, signal);
+    await git(['checkout', 'main'], repoDir, signal);
     return { success: false, error: `Failed to checkout ${branchName}: ${err}` };
   }
 
@@ -717,8 +839,9 @@ async function executeRevision(options: RevisionTaskOptions): Promise<Orchestrat
   //    stream the agent's thinking into a single live message there and finalize
   //    it with the result (ack → work → done/fail). Untracked / non-Discord
   //    jobs get a no-op session and fall back to `notifyOnRevisionComplete`.
-  const session = resolveActivity(prTarget(prNumber, repo));
+  const session = jobActivity(prTarget(prNumber, repo), signal, activity);
   await session.ack();
+  signal.throwIfAborted();
   const settle = async (r: OrchestratorResult): Promise<OrchestratorResult> => {
     if (session.delivered) untrackPR(prNumber, repo);
     return { ...r, deliveredToUser: session.delivered };
@@ -726,23 +849,25 @@ async function executeRevision(options: RevisionTaskOptions): Promise<Orchestrat
 
   let result: AgentResult;
   try {
-    result = await agent.execute({ prompt }, repoDir, (p) => session.work(p));
+    result = await agent.execute({ prompt }, repoDir, (p) => session.work(p), signal);
   } catch (err) {
-    git(['checkout', 'main'], repoDir);
+    rethrowIfStopping(err, signal);
+    await git(['checkout', 'main'], repoDir, signal);
     await session.fail(`Couldn't apply revision: ${err}.`);
     return settle({ success: false, error: `Agent failed: ${err}` });
   }
 
+  signal.throwIfAborted();
   if (!result.success) {
-    git(['checkout', 'main'], repoDir);
+    await git(['checkout', 'main'], repoDir, signal);
     await session.fail(`Couldn't apply revision: ${result.error || 'agent reported failure'}.`);
     return settle({ success: false, error: result.error || 'Agent reported failure.' });
   }
 
   // 6. Anything to commit?
-  const changes = git(['status', '--porcelain'], repoDir);
+  const changes = await git(['status', '--porcelain'], repoDir, signal);
   if (!changes) {
-    git(['checkout', 'main'], repoDir);
+    await git(['checkout', 'main'], repoDir, signal);
     await session.fail(`Took a look but didn't end up changing anything.`);
     return settle({ success: false, error: 'Agent finished but made no changes.' });
   }
@@ -750,31 +875,33 @@ async function executeRevision(options: RevisionTaskOptions): Promise<Orchestrat
   // 7. Commit + push
   let newSha: string;
   try {
-    git(['add', '-A'], repoDir);
+    await git(['add', '-A'], repoDir, signal);
     const commitMsg = `Revision: ${feedback.split('\n')[0].slice(0, 80)}\n\nRequested by ${requestedBy}`;
-    git(['commit', '-F', '-'], repoDir, commitMsg);
-    const pushToken = await getInstallationToken();
-    setGitToken(repoDir, pushToken, repo);
-    git(['push', 'origin', branchName], repoDir);
-    newSha = git(['rev-parse', '--short', 'HEAD'], repoDir);
+    await git(['commit', '-F', '-'], repoDir, signal, { input: commitMsg });
+    const pushToken = await getInstallationToken(signal);
+    await setGitToken(repoDir, pushToken, signal, repo);
+    await git(['push', 'origin', branchName], repoDir, signal);
+    newSha = await git(['rev-parse', '--short', 'HEAD'], repoDir, signal);
   } catch (err) {
-    git(['checkout', 'main'], repoDir);
+    rethrowIfStopping(err, signal);
+    await git(['checkout', 'main'], repoDir, signal);
     await session.fail(`Made changes but couldn't push them: ${err}.`);
     return settle({ success: false, error: `Failed to push: ${err}` });
-  } finally {
-    git(['checkout', 'main'], repoDir);
   }
+  await git(['checkout', 'main'], repoDir, signal);
 
-  await session.done({
-    headline: `Revision pushed to PR #${prNumber} (\`${newSha}\`): ${pr.htmlUrl}`,
-    actions: { kind: 'pr-actions', repo, prNumber },
-  });
+  signal.throwIfAborted();
 
   log.audit({
     type: 'coding',
     model: agent.name,
     input_summary: `revision ${repo}/PR${prNumber}: ${feedback.slice(0, 200)}`,
     result: `Pushed ${newSha}`,
+  });
+
+  await session.done({
+    headline: `Revision pushed to PR #${prNumber} (\`${newSha}\`): ${pr.htmlUrl}`,
+    actions: { kind: 'pr-actions', repo, prNumber },
   });
 
   return settle({ success: true, prUrl: pr.htmlUrl, prNumber: pr.number, summary: result.summary });

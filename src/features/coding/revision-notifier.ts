@@ -22,6 +22,7 @@ export function notifyOnRevisionComplete(
     const tracked = getTrackedPR(prNumber, repo);
     if (!tracked) return;
     try {
+      if (result.deliveredToUser) return;
       if (result.success) {
         await notifyUser(
           tracked,

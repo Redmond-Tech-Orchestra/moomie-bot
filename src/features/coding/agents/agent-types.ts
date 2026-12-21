@@ -53,5 +53,5 @@ export interface CodingAgent {
    * intermediate thinking/steps to the user. Agents that can't introspect their
    * own progress may ignore it.
    */
-  execute(task: AgentTask, workingDir: string, onProgress?: ProgressCallback): Promise<AgentResult>;
+  execute(task: AgentTask, workingDir: string, onProgress?: ProgressCallback, signal?: AbortSignal): Promise<AgentResult>;
 }
