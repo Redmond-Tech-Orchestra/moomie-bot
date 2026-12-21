@@ -1,5 +1,6 @@
 import { getDb, registerMigration } from '../../db.js';
 import { createLogger } from '../../logger.js';
+import { redactNullable } from '../../redact.js';
 
 const log = createLogger('Audit');
 
@@ -64,9 +65,9 @@ export function logAudit(entry: {
         entry.channel_id ?? null,
         entry.channel_name ?? null,
         entry.model ?? null,
-        entry.input_summary ?? null,
-        entry.output_json ?? null,
-        entry.result ?? null,
+        redactNullable(entry.input_summary) ?? null,
+        redactNullable(entry.output_json) ?? null,
+        redactNullable(entry.result) ?? null,
         entry.tokens_in ?? null,
         entry.tokens_out ?? null,
       );

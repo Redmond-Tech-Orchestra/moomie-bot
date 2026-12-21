@@ -16,8 +16,15 @@ import {
   getAuditStats,
 } from './audit-store.js';
 import { getRecentLogs, createLogger } from '../../logger.js';
+import { redactSecrets } from '../../redact.js';
+import { isDirectLoopbackRequest } from './request-origin.js';
 
 const log = createLogger('MCP');
+
+/** Serialize tool output, scrubbing secrets as a last line of defense. */
+function textContent(data: unknown): { type: 'text'; text: string } {
+  return { type: 'text', text: redactSecrets(JSON.stringify(data, null, 2)) };
+}
 
 function createMcpServer(): McpServer {
   const server = new McpServer({
@@ -35,7 +42,7 @@ function createMcpServer(): McpServer {
   }, async ({ active_only }) => {
     const events = active_only ? getActiveEvents() : getAllEvents();
     return {
-      content: [{ type: 'text', text: JSON.stringify(events, null, 2) }],
+      content: [textContent(events)],
     };
   });
 
@@ -59,7 +66,7 @@ function createMcpServer(): McpServer {
       items = getAllOpenItems();
     }
     return {
-      content: [{ type: 'text', text: JSON.stringify(items, null, 2) }],
+      content: [textContent(items)],
     };
   });
 
@@ -72,7 +79,7 @@ function createMcpServer(): McpServer {
   }, async ({ hours, type }) => {
     const entries = getRecentAudit(hours, type);
     return {
-      content: [{ type: 'text', text: JSON.stringify(entries, null, 2) }],
+      content: [textContent(entries)],
     };
   });
 
@@ -84,7 +91,7 @@ function createMcpServer(): McpServer {
   }, async ({ days }) => {
     const stats = getAuditStats(days);
     return {
-      content: [{ type: 'text', text: JSON.stringify(stats, null, 2) }],
+      content: [textContent(stats)],
     };
   });
 
@@ -100,7 +107,7 @@ function createMcpServer(): McpServer {
   }, async ({ hours, tag, level, search, limit }) => {
     const entries = getRecentLogs({ hours, tag, level, search, limit });
     return {
-      content: [{ type: 'text', text: JSON.stringify(entries, null, 2) }],
+      content: [textContent(entries)],
     };
   });
 
@@ -112,6 +119,13 @@ function createMcpServer(): McpServer {
  * Stateless mode — each request gets its own transport.
  */
 export function mountMcp(app: Express): void {
+  // Temporary lockdown until real auth lands: only direct loopback calls (the
+  // in-container coding agent) may use /mcp. Anything proxied by nginx gets 404.
+  app.all('/mcp', (req: Request, res: Response, next) => {
+    if (isDirectLoopbackRequest(req)) return next();
+    res.status(404).end();
+  });
+
   app.post('/mcp', async (req: Request, res: Response) => {
     const mcpServer = createMcpServer();
     try {
