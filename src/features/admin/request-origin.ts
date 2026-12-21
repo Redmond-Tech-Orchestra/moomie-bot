@@ -13,3 +13,9 @@ export function isDirectLoopbackRequest(req: Request): boolean {
   const host = (req.hostname || '').toLowerCase();
   return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
 }
+
+/** Client key for rate limiting. nginx overwrites X-Real-IP with the peer address. */
+export function clientKey(req: Request): string {
+  const realIp = req.headers['x-real-ip'];
+  return (Array.isArray(realIp) ? realIp[0] : realIp) || req.socket.remoteAddress || 'unknown';
+}
