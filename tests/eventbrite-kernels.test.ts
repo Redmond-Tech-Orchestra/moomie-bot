@@ -163,29 +163,35 @@ test('registration_curve does not treat a live snapshot as final', { skip: !PYTH
   assert.equal(pace[3].end_local, '2026-06-25T02:18-07:00');
 });
 
-test('sales_pace combines a series into one concert and compares at the live t-minus', { skip: !PYTHON && 'python3 not available' }, (t) => {
+test('sales_pace gives each date its own line, measured from that date, and compares at a point all dates reached', { skip: !PYTHON && 'python3 not available' }, (t) => {
   const root = julySeriesFixture();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const out = runKernels(root, 'print(json.dumps(sales_pace(["shakespeare"], "all", days=30), default=str))');
 
-  assert.equal(out.reference_tminus, 21.7);
-  const [run] = out.concerts as Json[];
-  assert.equal(run.label, "All the World's a Song (Thu Jul 16 + Sat Jul 18)");
-  assert.equal(run.current, 19);
-  assert.equal(run.final, null);
-  assert.equal(run.at_reference, 19);
-  const curve = run.curve as Array<[number, number]>;
-  assert.deepEqual(curve[0], [30, 6]);
-  assert.ok(curve.every(([d]) => d >= 21.7), 'a live curve stops at the snapshot instead of flattening to day 0');
+  assert.equal(out.reference_tminus, 23.6, 'Saturday is 23.6 days out, so both dates have data at T-23.6');
+  const [thu, sat] = out.concerts as Json[];
+  assert.equal(thu.label, "All the World's a Song (Thu Jul 16)");
+  assert.equal(sat.label, "All the World's a Song (Sat Jul 18)");
+  assert.equal(thu.current, 15);
+  assert.equal(sat.current, 4);
+  assert.equal(thu.final, null);
+  assert.equal(thu.at_reference, 10);
+  assert.equal(sat.at_reference, 4);
+  assert.deepEqual((thu.curve as Array<[number, number]>)[0], [30, 5]);
+  assert.deepEqual((sat.curve as Array<[number, number]>)[0], [30, 1], "Saturday's T-30 is two days after Thursday's");
+  assert.ok((thu.curve as Array<[number, number]>).every(([d]) => d >= 21.7), 'a live curve stops at the snapshot instead of flattening to day 0');
 });
 
-test('sales_projection scales today by the comparable ramp and ignores placeholder capacity', { skip: !PYTHON && 'python3 not available' }, (t) => {
+test('sales_projection projects each date separately and ignores placeholder capacity', { skip: !PYTHON && 'python3 not available' }, (t) => {
   const root = julySeriesFixture();
   addPastConcert(root);
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const out = runKernels(root, 'print(json.dumps(sales_projection("901", comparables=["700"], buckets=("free",)), default=str))');
 
-  const free = (out.buckets as Record<string, Json>).free;
+  const buckets = out.buckets as Record<string, Json>;
+  assert.deepEqual(Object.keys(buckets), ['Thu Jul 16 free'], 'Saturday sells no free tickets, so it gets no free projection');
+  const free = buckets['Thu Jul 16 free'];
+  assert.equal(free.tminus, 21.7);
   assert.equal(free.current, 15);
   assert.equal(free.capacity, 970, "Saturday's hidden 0-sale free class is not real capacity");
   assert.deepEqual(free.by_comparable, [{ label: 'Spring Concert', pct_at_tminus: 50, projected_final: 30 }]);

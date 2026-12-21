@@ -499,7 +499,8 @@ Default analysis behavior for active/upcoming events:
 Standard charts (use these instead of writing matplotlib, so the same question gives the same chart).
 Each saves a PNG in cwd and returns the numbers it plotted; quote those numbers so the text matches the chart.
 Keep the defaults unless the user asks otherwise. Only hand-write a chart when no standard chart fits.
-\`concerts\`/\`spec\` take name fragments (e.g. \`"origins"\`) or event ids; all dates of a series count as one concert.
+\`concerts\`/\`spec\` take name fragments (e.g. \`"origins"\`) or event ids and resolve to whole concerts, but charts and
+projections show each date of a multi-date run separately, measured from that date's own start.
 - **Sales pace / velocity / "compare to previous concerts at the same point in time"** →
   \`chart_sales_pace(concerts, buckets=("all", "paid"), days=60)\`, e.g.
   \`chart_sales_pace(["origins", "shakespeare", "symphonic fantasia", "tchaik"])\`. Quote \`at_reference\` and

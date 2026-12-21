@@ -595,57 +595,87 @@ def _resolve_concerts(concerts, data_dir=None):
     return sorted(out, key=lambda c: c["start"])
 
 
-def sales_pace(concerts, bucket="all", days=60, as_of=None, data_dir=None):
-    """Cumulative registrations by days before each concert, on one shared axis.
+def _date_units(groups, data_dir=None):
+    """One unit per concert date. Multi-date runs are split so each date is measured from its own start."""
+    units = []
+    for c in groups:
+        if len(c["event_ids"]) == 1:
+            units.append(dict(c, series_key=c["key"], date_index=0, date=None))
+            continue
+        base = c["label"].split(" (")[0]
+        for i, e in enumerate(c["event_ids"]):
+            date = event_label(e, data_dir).rsplit(" ", 1)[0]
+            units.append({"key": f"{c['key']}:{e}", "series_key": c["key"], "date_index": i, "date": date,
+                          "label": f"{base} ({date})", "event_ids": [e], "start": event_start(e, data_dir)})
+    return units
 
-    concerts: event ids or name fragments ('origins', 'shakespeare', ...). All dates
-    of a series are combined into one concert, measured from its first date.
-    bucket: 'all' (every active ticket), 'free', 'paid', 'paid_or_reserved', or an
-    exact bucket. Live concerts stop at their snapshot (or as_of).
 
-    Returns {"reference_tminus", "concerts": [...]}, where each concert has its
-    curve [(days_before, cumulative)], current/final counts, and the count and
-    trailing 7-day velocity at reference_tminus (the newest live concert's
-    current t-minus), i.e. the same-point-in-time comparison.
-    """
+def _leads(c, as_of_dt, bucket, data_dir=None):
+    """Days between each active ticket's purchase and its own date's start (negative = door sale)."""
+    out = []
+    for row, rb, _, start in _concert_rows(c, as_of_dt, data_dir):
+        created = utc(row.get("created"))
+        if created and start and _bucket_matches(bucket, rb):
+            out.append((start - created).total_seconds() / 86400)
+    return out
+
+
+def _pace_units(units, bucket="all", days=60, as_of=None, data_dir=None):
     result = []
-    for c in _resolve_concerts(concerts, data_dir):
-        start = c["start"]
-        as_of_dt = min(resolve_as_of(e, as_of, data_dir) for e in c["event_ids"])
-        created = []
-        for e in c["event_ids"]:
-            created += [utc(r.get("created")) for r in rows_for_bucket(e, bucket, cutoff=as_of_dt, data_dir=data_dir)]
-        created = sorted(dt for dt in created if dt)
-        ended = all(has_ended(e, as_of_dt, data_dir) for e in c["event_ids"])
-        now_tminus = max(0.0, (start - as_of_dt).total_seconds() / 86400)
+    for c in units:
+        as_of_dt = _concert_as_of(c, as_of, data_dir)
+        leads = _leads(c, as_of_dt, bucket, data_dir)
+        ended = _concert_ended(c, as_of_dt, data_dir)
+        now_tminus = max(0.0, (c["start"] - as_of_dt).total_seconds() / 86400)
         curve = []
         for d in range(days, -1, -1):
             if d < now_tminus and not ended:
                 break
-            cutoff = start - timedelta(days=d)
-            curve.append((d, sum(1 for dt in created if dt <= cutoff)))
+            # Day 0 of an ended date includes door sales after the start, so it matches the final count.
+            curve.append((d, len(leads) if d == 0 and ended else sum(1 for x in leads if x >= d)))
         if not ended:
-            curve.append((round(now_tminus, 2), len(created)))
+            curve.append((round(now_tminus, 2), len(leads)))
         result.append({
             "label": c["label"],
             "event_ids": c["event_ids"],
+            "date": c.get("date"),
+            "date_index": c.get("date_index", 0),
             "ended": ended,
             "tminus_now": None if ended else round(now_tminus, 1),
-            "current": len(created),
-            "final": len(created) if ended else None,
+            "current": len(leads),
+            "final": len(leads) if ended else None,
             "curve": curve,
-            "_created": created,
-            "_start": start,
+            "_leads": leads,
+            "_now": None if ended else now_tminus,
         })
-    live = [c for c in result if not c["ended"]]
-    ref = min((c["tminus_now"] for c in live), default=None)
+    live = [c["_now"] for c in result if not c["ended"]]
+    # Compare at the latest t-minus every live date has already reached.
+    ref = max(live) if live else None
     for c in result:
         if ref is not None:
-            at = c["_start"] - timedelta(days=ref)
-            c["at_reference"] = sum(1 for dt in c["_created"] if dt <= at)
-            c["velocity_7d_at_reference"] = round(sum(1 for dt in c["_created"] if at - timedelta(days=7) < dt <= at) / 7, 1)
-        del c["_created"], c["_start"]
-    return {"bucket": bucket, "days": days, "reference_tminus": ref, "concerts": result}
+            known = c["ended"] or c["_now"] <= ref + 1e-9
+            c["at_reference"] = sum(1 for x in c["_leads"] if x >= ref) if known else None
+            c["velocity_7d_at_reference"] = round(sum(1 for x in c["_leads"] if ref <= x < ref + 7) / 7, 1) if known else None
+        del c["_leads"], c["_now"]
+    return {"bucket": bucket, "days": days, "reference_tminus": round(ref, 1) if ref is not None else None,
+            "live_dates": len(live), "concerts": result}
+
+
+def sales_pace(concerts, bucket="all", days=60, as_of=None, data_dir=None):
+    """Cumulative registrations by days before each concert date, on one shared axis.
+
+    concerts: event ids or name fragments ('origins', 'shakespeare', ...). Each date of
+    a multi-date run is its own line, measured from that date's start, labelled e.g.
+    "All the World's a Song (Thu Jul 16)".
+    bucket: 'all' (every active ticket), 'free', 'paid', 'paid_or_reserved', or an
+    exact bucket. Live dates stop at their snapshot (or as_of).
+
+    Returns {"reference_tminus", "concerts": [...]}, where each line has its curve
+    [(days_before, cumulative)], current/final counts, and the count and trailing
+    7-day velocity at reference_tminus (the latest t-minus every live date has
+    reached), i.e. the same-point-in-time comparison.
+    """
+    return _pace_units(_date_units(_resolve_concerts(concerts, data_dir), data_dir), bucket, days, as_of, data_dir)
 
 
 BUCKET_TITLES = {
@@ -658,6 +688,7 @@ BUCKET_TITLES = {
 }
 
 BUCKET_ORDER = ("free", "ada_free", "paid", "ada_paid", "reserved", "donation")
+DATE_LINESTYLES = ("-", "-.", ":")
 BUCKET_COLORS = {
     "free": "#4c9f70", "ada_free": "#a3d4b5",
     "paid": "#3b6fb6", "ada_paid": "#9dbbe3",
@@ -703,21 +734,25 @@ def chart_sales_pace(concerts, buckets=("all",), days=60, as_of=None, filename=N
         data = panels[b]
         ref = data["reference_tminus"]
         for c in data["concerts"]:
+            if c.get("date") and not c["current"]:
+                continue
             xs = [p[0] for p in c["curve"]]
             ys = [p[1] for p in c["curve"]]
             if ref is not None:
-                tag = f"{c['at_reference']:,} at T-{ref:g}"
+                tag = f"{c['at_reference']:,} at T-{ref:g}" if c.get("at_reference") is not None else f"T-{ref:g} not reached yet"
             else:
                 tag = f"{c['final']:,} final"
             if not c["ended"]:
                 tag += " (live)"
             ax.plot(xs, ys, color=color_of.get(c["label"]), linewidth=2.4 if not c["ended"] else 1.6,
+                    linestyle=DATE_LINESTYLES[c.get("date_index", 0) % len(DATE_LINESTYLES)],
                     alpha=1.0 if not c["ended"] else 0.85, label=f"{c['label']}: {tag}")
             if not c["ended"] and xs:
                 ax.plot([xs[-1]], [ys[-1]], "o", color=color_of.get(c["label"]))
         if ref is not None:
             ax.axvline(ref, color="0.4", linestyle="--", linewidth=1)
-            ax.annotate(f"today: T-{ref:g}", (ref, 1), xycoords=("data", "axes fraction"),
+            note = f"today: T-{ref:g}" if data.get("live_dates", 1) == 1 else f"compared at T-{ref:g}"
+            ax.annotate(note, (ref, 1), xycoords=("data", "axes fraction"),
                         xytext=(4, -12), textcoords="offset points", fontsize=8, color="0.3")
         ax.set_title(BUCKET_TITLES.get(b, b), fontsize=11, loc="left")
         ax.set_ylabel("Cumulative registrations")
@@ -730,7 +765,7 @@ def chart_sales_pace(concerts, buckets=("all",), days=60, as_of=None, filename=N
     if not filename:
         filename = f"sales-pace-{_join_slugs(c['label'] for c in first['concerts'])}.png"
     _finish_figure(fig, "Ticket sales pace by days before concert",
-                   f"Active registrations (refunds/cancellations excluded). Data as of {as_of_text}. Multi-date runs are combined from their first date.",
+                   f"Active registrations (refunds/cancellations excluded). Data as of {as_of_text}. Each date of a multi-date run is its own line, measured from that date's start.",
                    filename)
     return {"file": filename, "panels": panels}
 
@@ -813,11 +848,9 @@ def default_comparables(spec, n=3, min_registrations=500, data_dir=None):
     return picks
 
 
-def bucket_capacity(spec, bucket, data_dir=None):
-    """Seats offered in a bucket across all dates, ignoring hidden zero-sale placeholders."""
-    c = concert(spec, data_dir)
+def _capacity_for_ids(event_ids, bucket, data_dir=None):
     total = 0
-    for e in c["event_ids"]:
+    for e in event_ids:
         sold = Counter(str(r.get("ticket_class_id")) for r in active_attendees(e, data_dir))
         for tc_id, tc in ticket_classes(e, data_dir).items():
             if tc.get("hidden") and not sold.get(tc_id):
@@ -827,21 +860,26 @@ def bucket_capacity(spec, bucket, data_dir=None):
     return total or None
 
 
-def _cumulative(created, start, days_before):
-    cutoff = start - timedelta(days=days_before)
-    return sum(1 for dt in created if dt <= cutoff)
+def bucket_capacity(spec, bucket, data_dir=None):
+    """Seats offered in a bucket across all dates, ignoring hidden zero-sale placeholders."""
+    return _capacity_for_ids(concert(spec, data_dir)["event_ids"], bucket, data_dir)
 
 
 # ─── Projection ──────────────────────────────────────────────────────────────
 
 def sales_projection(spec, comparables=None, buckets=("free", "paid"), as_of=None, data_dir=None):
-    """Project final sales with the ramp-percentage method, per bucket.
+    """Project final sales with the ramp-percentage method, per date and bucket.
 
     For each comparable (default: 3 most recent ended concerts with 500+ tickets),
     take its count at today's t-minus as a share of its count on each later day
     (ending at its final). Scale today's count by those ratios. The band is the
     min..max across comparables, the middle is the median, and everything is
     capped at the bucket's capacity (non-placeholder classes).
+
+    Every ticket is measured from its own date's start, for the target and the
+    comparables. A multi-date run is projected per date, keyed like
+    "Thu Jul 16 free", skipping buckets a date doesn't sell; a single date keeps
+    plain bucket keys ("free", "paid").
     """
     import statistics
     c = concert(spec, data_dir)
@@ -849,46 +887,57 @@ def sales_projection(spec, comparables=None, buckets=("free", "paid"), as_of=Non
     if _concert_ended(c, as_of_dt, data_dir):
         return {"label": c["label"], "ended": True, "buckets": {}}
     comps = [concert(x, data_dir) for x in (comparables or default_comparables(c["event_ids"][0], data_dir=data_dir))]
-    tminus = max(0.0, (c["start"] - as_of_dt).total_seconds() / 86400)
-    rows = _concert_rows(c, as_of_dt, data_dir)
-    out = {"label": c["label"], "ended": False, "as_of": as_of_dt.isoformat(), "tminus": round(tminus, 1),
+    units = [u for u in _date_units([c], data_dir) if not _concert_ended(u, as_of_dt, data_dir)]
+    multi = len(c["event_ids"]) > 1
+    tminus_of = {u["key"]: max(0.0, (u["start"] - as_of_dt).total_seconds() / 86400) for u in units}
+    out = {"label": c["label"], "ended": False, "as_of": as_of_dt.isoformat(),
+           "tminus": round(min(tminus_of.values()), 1),
            "comparables": [x["label"] for x in comps], "buckets": {}}
-    future_days = [d for d in range(int(tminus), -1, -1) if d < tminus] or [0]
-    for b in buckets:
-        current = sum(1 for _, rb, _, _ in rows if _bucket_matches(b, rb))
-        capacity = bucket_capacity(c["event_ids"][0], b, data_dir)
-        per_comp, curves = [], []
-        for x in comps:
-            x_as_of = _concert_as_of(x, None, data_dir)
-            created = sorted(utc(r.get("created")) for r, rb, _, _ in _concert_rows(x, x_as_of, data_dir)
-                             if _bucket_matches(b, rb) and utc(r.get("created")))
-            at_t = _cumulative(created, x["start"], tminus)
-            final = len(created)
-            if not at_t or not final:
-                per_comp.append({"label": x["label"], "pct_at_tminus": None, "projected_final": None, "skipped": "no sales at this t-minus"})
+    comp_leads = {}
+    for u in units:
+        tminus = tminus_of[u["key"]]
+        future_days = [d for d in range(int(tminus), -1, -1) if d < tminus] or [0]
+        for b in buckets:
+            current = len(_leads(u, as_of_dt, b, data_dir))
+            capacity = _capacity_for_ids(u["event_ids"], b, data_dir)
+            if multi and not current and not capacity:
                 continue
-            # Day 0 uses the final count so door sales after the start are included.
-            curves.append([current * (final if d == 0 else _cumulative(created, x["start"], d)) / at_t for d in future_days])
-            per_comp.append({"label": x["label"], "pct_at_tminus": round(at_t / final * 100, 1), "projected_final": round(current * final / at_t)})
-        entry = {"current": current, "capacity": capacity, "by_comparable": per_comp}
-        if curves:
-            cap = (lambda v: min(v, capacity)) if capacity else (lambda v: v)
-            points = []
-            for i, d in enumerate(future_days):
-                vals = [cv[i] for cv in curves]
-                points.append((d, round(cap(min(vals))), round(cap(statistics.median(vals))), round(cap(max(vals)))))
-            entry.update({
-                "low": points[-1][1], "mid": points[-1][2], "high": points[-1][3],
-                "uncapped_mid": round(statistics.median(cv[-1] for cv in curves)),
-                "curve": [(round(tminus, 2), current, current, current)] + points,
-                "sells_out_by": next((p[0] for p in points if capacity and p[2] >= capacity), None),
-            })
-        out["buckets"][b] = entry
+            per_comp, curves = [], []
+            for x in comps:
+                if (x["key"], b) not in comp_leads:
+                    comp_leads[(x["key"], b)] = _leads(x, _concert_as_of(x, None, data_dir), b, data_dir)
+                leads = comp_leads[(x["key"], b)]
+                at_t = sum(1 for v in leads if v >= tminus)
+                final = len(leads)
+                if not at_t or not final:
+                    per_comp.append({"label": x["label"], "pct_at_tminus": None, "projected_final": None, "skipped": "no sales at this t-minus"})
+                    continue
+                # Day 0 uses the final count so door sales after the start are included.
+                curves.append([current * (final if d == 0 else sum(1 for v in leads if v >= d)) / at_t for d in future_days])
+                per_comp.append({"label": x["label"], "pct_at_tminus": round(at_t / final * 100, 1), "projected_final": round(current * final / at_t)})
+            entry = {"bucket": b, "date": u.get("date"), "event_ids": u["event_ids"], "tminus": round(tminus, 1),
+                     "current": current, "capacity": capacity, "by_comparable": per_comp}
+            if curves:
+                cap = (lambda v: min(v, capacity)) if capacity else (lambda v: v)
+                points = []
+                for i, d in enumerate(future_days):
+                    vals = [cv[i] for cv in curves]
+                    points.append((d, round(cap(min(vals))), round(cap(statistics.median(vals))), round(cap(max(vals)))))
+                entry.update({
+                    "low": points[-1][1], "mid": points[-1][2], "high": points[-1][3],
+                    "uncapped_mid": round(statistics.median(cv[-1] for cv in curves)),
+                    "curve": [(round(tminus, 2), current, current, current)] + points,
+                    "sells_out_by": next((p[0] for p in points if capacity and p[2] >= capacity), None),
+                })
+            out["buckets"][f"{u['date']} {b}" if multi else b] = entry
     return out
 
 
 def chart_sales_projection(spec, comparables=None, buckets=("free", "paid"), days=60, as_of=None, filename=None, data_dir=None):
-    """Standard projection chart: actual so far, median projection, min..max band, capacity line."""
+    """Standard projection chart: actual so far, median projection, min..max band, capacity line.
+
+    One panel per projected (date, bucket); multi-date runs get a panel per date.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -897,11 +946,14 @@ def chart_sales_projection(spec, comparables=None, buckets=("free", "paid"), day
     proj = sales_projection(spec, comparables, buckets, as_of, data_dir)
     c = concert(spec, data_dir)
     color = concert_color(c["event_ids"][0], data_dir)
-    fig, axes = plt.subplots(len(buckets), 1, figsize=(10, 4.2 * len(buckets)), sharex=True, squeeze=False)
-    for ax, b in zip(axes[:, 0], buckets):
-        actual = sales_pace([c["event_ids"][0]], b, days, as_of, data_dir)["concerts"][0]["curve"]
-        ax.plot([p[0] for p in actual], [p[1] for p in actual], color=color, linewidth=2.4, label=f"Actual: {proj['buckets'].get(b, {}).get('current', 0):,} today")
-        e = proj["buckets"].get(b) or {}
+    panels = list(proj["buckets"].items()) or [(b, {"bucket": b, "event_ids": c["event_ids"][:1]}) for b in buckets]
+    units = {u["event_ids"][0]: u for u in _date_units([c], data_dir)}
+    fig, axes = plt.subplots(len(panels), 1, figsize=(10, 4.2 * len(panels)), sharex=True, squeeze=False)
+    for ax, (key, e) in zip(axes[:, 0], panels):
+        b = e["bucket"]
+        unit = units[e["event_ids"][0]]
+        actual = _pace_units([unit], b, days, as_of, data_dir)["concerts"][0]["curve"]
+        ax.plot([p[0] for p in actual], [p[1] for p in actual], color=color, linewidth=2.4, label=f"Actual: {e.get('current', 0):,} today")
         if e.get("curve"):
             xs = [p[0] for p in e["curve"]]
             ax.fill_between(xs, [p[1] for p in e["curve"]], [p[3] for p in e["curve"]], color=color, alpha=0.18, linewidth=0,
@@ -909,9 +961,10 @@ def chart_sales_projection(spec, comparables=None, buckets=("free", "paid"), day
             ax.plot(xs, [p[2] for p in e["curve"]], color=color, linestyle="--", linewidth=1.8, label=f"Projected final (median): {e['mid']:,}")
         if e.get("capacity"):
             ax.axhline(e["capacity"], color="0.3", linestyle=":", linewidth=1.2, label=f"Capacity: {e['capacity']:,}")
-        if proj.get("tminus") is not None:
-            ax.axvline(proj["tminus"], color="0.4", linestyle="--", linewidth=1)
-        ax.set_title(BUCKET_TITLES.get(b, b), fontsize=11, loc="left")
+        if e.get("tminus") is not None:
+            ax.axvline(e["tminus"], color="0.4", linestyle="--", linewidth=1)
+        title = BUCKET_TITLES.get(b, b)
+        ax.set_title(f"{e['date']}: {title}" if e.get("date") else title, fontsize=11, loc="left")
         ax.set_ylabel("Cumulative registrations")
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=8, loc="upper left")
@@ -1225,16 +1278,14 @@ def sales_report(spec=None, as_of=None, data_dir=None):
         lines.append(f"- {d['label']}: {d['registered']:,} registered ({d['sells']}), {d['checked_in']:,} checked in")
     all_panel = pace["panels"]["all"]
     ref = all_panel["reference_tminus"]
+    mine = [x for x in all_panel["concerts"] if x["event_ids"][0] in c["event_ids"]]
+    others = [x for x in all_panel["concerts"] if x["event_ids"][0] not in c["event_ids"]]
+    show = lambda x, k, suffix="": "n/a" if x.get(k) is None else f"{x[k]:,}{suffix}"
     if ref is not None:
-        mine = next(x for x in all_panel["concerts"] if x["event_ids"][0] in c["event_ids"])
-        others = [x for x in all_panel["concerts"] if x is not mine]
-        lines.append(f"- Same point (T-{ref:g} days): {mine['at_reference']:,} vs " + ", ".join(f"{x['label']} {x['at_reference']:,}" for x in others))
-        lines.append(f"- Last 7 days: {mine['velocity_7d_at_reference']}/day vs " + ", ".join(f"{x['label']} {x['velocity_7d_at_reference']}/day" for x in others))
-    else:
-        mine = next(x for x in all_panel["concerts"] if x["event_ids"][0] in c["event_ids"])
-        others = [x for x in all_panel["concerts"] if x is not mine]
-        if others:
-            lines.append(f"- Final registrations: {mine['final']:,} vs " + ", ".join(f"{x['label']} {x['final']:,}" for x in others))
+        lines.append(f"- Same point (T-{ref:g} days before each date): " + ", ".join(f"{x['label']} {show(x, 'at_reference')}" for x in mine + others))
+        lines.append("- Last 7 days before that point: " + ", ".join(f"{x['label']} {show(x, 'velocity_7d_at_reference', '/day')}" for x in mine + others))
+    elif others or len(mine) > 1:
+        lines.append("- Final registrations: " + ", ".join(f"{x['label']} {show(x, 'final')}" for x in mine + others))
     if proj:
         for b, e in proj["projection"]["buckets"].items():
             if e.get("mid") is not None:
