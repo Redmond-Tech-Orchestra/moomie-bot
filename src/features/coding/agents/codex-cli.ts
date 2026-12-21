@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { startAgentProcess } from './agent-process.js';
+import { CODEX_MODEL } from '../../../config.js';
 import { CodingProcessTimeout, UnconfirmedProcessExit } from '../managed-process.js';
 import path from 'node:path';
 import type { CodingAgent, AgentTask, AgentResult, CodingProgress, ProgressCallback } from './agent-types.js';
@@ -178,7 +179,7 @@ export class CodexAgent implements CodingAgent {
 
   private async runCodex(prompt: string, cwd: string, onProgress?: ProgressCallback, signal?: AbortSignal): Promise<string> {
     const startedAt = Date.now();
-    const model = process.env.CODEX_MODEL;
+    const model = CODEX_MODEL;
     const sandbox = process.env.CODEX_SANDBOX || 'workspace-write';
 
     // `exec -` reads the prompt from stdin (no shell-quoting issues); `--json`

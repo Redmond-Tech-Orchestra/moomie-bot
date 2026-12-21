@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { startAgentProcess } from './agent-process.js';
+import { GEMINI_CLI_MODEL } from '../../../config.js';
 import { CodingProcessTimeout, UnconfirmedProcessExit } from '../managed-process.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -227,7 +228,7 @@ export class GeminiAgent implements CodingAgent {
 
   private async runGemini(prompt: string, cwd: string, onProgress?: ProgressCallback, signal?: AbortSignal): Promise<string> {
     const startedAt = Date.now();
-    const model = process.env.GEMINI_MODEL;
+    const model = GEMINI_CLI_MODEL;
     const args = ['--yolo', '--skip-trust', '--policy', POLICY_PATH, '-p', '-'];
     if (model) args.push('-m', model);
 
