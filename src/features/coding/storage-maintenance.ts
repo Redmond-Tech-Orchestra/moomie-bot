@@ -50,17 +50,24 @@ export function getActiveWorkspacePaths(): string[] {
   return [...activeWorkspaces.keys()];
 }
 
-export async function withActiveWorkspace<T>(workspacePath: string, work: () => Promise<T>): Promise<T> {
+export function holdActiveWorkspace(workspacePath: string): () => void {
   const normalized = normalize(workspacePath);
   activeWorkspaces.set(normalized, (activeWorkspaces.get(normalized) ?? 0) + 1);
   markWorkspaceUsed(normalized);
-  try {
-    return await work();
-  } finally {
+  return () => {
     markWorkspaceUsed(normalized);
     const remaining = (activeWorkspaces.get(normalized) ?? 1) - 1;
     if (remaining > 0) activeWorkspaces.set(normalized, remaining);
     else activeWorkspaces.delete(normalized);
+  };
+}
+
+export async function withActiveWorkspace<T>(workspacePath: string, work: () => Promise<T>): Promise<T> {
+  const release = holdActiveWorkspace(workspacePath);
+  try {
+    return await work();
+  } finally {
+    release();
   }
 }
 

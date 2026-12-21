@@ -104,6 +104,7 @@ export function startServer(discordClient: Client): express.Express {
         queued: queueStatus.queued,
         runningForMin: queueStatus.runningForMs ? Math.round(queueStatus.runningForMs / 60000) : null,
         draining: queueStatus.draining,
+        pauseReason: queueStatus.pauseReason,
       },
       chat: {
         active: chatStatus.active,

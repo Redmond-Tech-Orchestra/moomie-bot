@@ -245,29 +245,41 @@ Queue health is available locally:
 curl http://localhost:3000/status
 ```
 
-To force-reset a stuck queue, send `SIGUSR1` to the process:
+To discard waiting jobs without interrupting the active job, set `BOT_PID` to
+the bot's PID (not an agent CLI PID) and send:
 
 ```bash
-kill -USR1 $(pidof node)
+kill -USR1 "$BOT_PID"
 ```
 
-This drains all queued jobs immediately. The currently running job will still finish (or hit its 35-min timeout).
+If `/status` shows `queue.pauseReason`, the queue is holding a workspace for
+cleanup or could not verify that it is safe. `SIGUSR1` leaves waiting jobs
+intact while the queue is paused. If it reports that operator recovery is
+required, inspect the logs and stop the entire bot container before repairing
+or replacing its coding checkout. Verify no processes are using the checkout
+before restarting the bot. Queued rows survive the restart; the timed-out job
+is failed and will not be automatically retried. Check GitHub for changes
+that may already have been pushed before retrying.
 
 ## Queue System
 
 - Max 5 jobs queued at a time
-- 35-minute hard timeout per job
-- 5-minute idle timeout (no agent output)
+- 35-minute deadline per job; the next job waits for shutdown and workspace recovery
+- 5-minute agent idle timeout and 30-minute agent runtime cap
 - Jobs waiting >1 hour are auto-discarded
 - Attachments cleaned up after every job (success or failure)
-- `GET /status` to check queue health; `kill -USR1` to unstick
+- `GET /status` to check queue health and any workspace pause
+
+The Linux coding runner uses Python 3 to supervise Git, npm and both agent
+CLIs. The container includes it. Outside Linux, a cancellation without
+process-tree confirmation pauses the queue rather than risking checkout reuse.
 
 ## Security
 
 - **Webhook signatures** — HMAC-SHA256 timing-safe verification
 - **Org membership gate** — Only org members can trigger the AI agent
 - **Agent sandbox** — `policies/agent-sandbox.toml` blocks destructive commands, network access, env/secret file reads
-- **No shell injection** — All git/agent commands use `execFileSync` with array args
+- **No shell injection** — Git and agent commands are launched with argument arrays, without a shell
 - **Adapter isolation** — ESLint prevents features from bypassing platform abstractions
 
 ## Project Structure

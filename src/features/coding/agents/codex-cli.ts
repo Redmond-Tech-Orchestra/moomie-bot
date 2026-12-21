@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
-import { spawn } from 'node:child_process';
+import { startAgentProcess } from './agent-process.js';
+import { CodingProcessTimeout, UnconfirmedProcessExit } from '../managed-process.js';
 import path from 'node:path';
 import type { CodingAgent, AgentTask, AgentResult, CodingProgress, ProgressCallback } from './agent-types.js';
 
@@ -153,15 +154,16 @@ function createEventParser(startedAt: number, state: StreamState, onProgress?: P
 export class CodexAgent implements CodingAgent {
   name = 'Codex CLI';
 
-  async execute(task: AgentTask, workingDir: string, onProgress?: ProgressCallback): Promise<AgentResult> {
+  async execute(task: AgentTask, workingDir: string, onProgress?: ProgressCallback, signal?: AbortSignal): Promise<AgentResult> {
     const prompt = this.buildPrompt(task);
     try {
-      const summary = await this.runCodex(prompt, workingDir, onProgress);
+      const summary = await this.runCodex(prompt, workingDir, onProgress, signal);
       return {
         success: true,
         summary: summary.slice(0, 2000) || 'Changes applied by Codex CLI.',
       };
     } catch (err) {
+      if (err instanceof CodingProcessTimeout || err instanceof UnconfirmedProcessExit) throw err;
       return {
         success: false,
         summary: '',
@@ -174,94 +176,44 @@ export class CodexAgent implements CodingAgent {
     return `${task.prompt}\n\nMake the necessary code changes directly. Do not ask questions — just implement the task.`;
   }
 
-  private static IDLE_TIMEOUT = 5 * 60 * 1000;  // 5 min no output → kill
-  private static MAX_TIMEOUT = 30 * 60 * 1000;  // 30 min hard cap
+  private async runCodex(prompt: string, cwd: string, onProgress?: ProgressCallback, signal?: AbortSignal): Promise<string> {
+    const startedAt = Date.now();
+    const model = process.env.CODEX_MODEL;
+    const sandbox = process.env.CODEX_SANDBOX || 'workspace-write';
 
-  private runCodex(prompt: string, cwd: string, onProgress?: ProgressCallback): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const startedAt = Date.now();
-      const model = process.env.CODEX_MODEL;
-      const sandbox = process.env.CODEX_SANDBOX || 'workspace-write';
+    // `exec -` reads the prompt from stdin (no shell-quoting issues); `--json`
+    // streams JSONL events to stdout; `--ephemeral` skips session files;
+    // `--ignore-user-config` keeps runs hermetic on dev/server boxes.
+    const args = [
+      CODEX_BIN, 'exec', '-',
+      '--json',
+      '--sandbox', sandbox,
+      '--skip-git-repo-check',
+      '--ephemeral',
+      '--ignore-user-config',
+      '--color', 'never',
+      '-C', cwd,
+    ];
+    if (model) args.push('-m', model);
 
-      // `exec -` reads the prompt from stdin (no shell-quoting issues); `--json`
-      // streams JSONL events to stdout; `--ephemeral` skips session files;
-      // `--ignore-user-config` keeps runs hermetic on dev/server boxes.
-      const args = [
-        CODEX_BIN, 'exec', '-',
-        '--json',
-        '--sandbox', sandbox,
-        '--skip-git-repo-check',
-        '--ephemeral',
-        '--ignore-user-config',
-        '--color', 'never',
-        '-C', cwd,
-      ];
-      if (model) args.push('-m', model);
-
-      const child = spawn(process.execPath, args, {
-        cwd,
-        // Codex authenticates from CODEX_API_KEY for a single exec run; map it to
-        // the bot's existing OPENAI_API_KEY so no separate login is required.
-        env: { ...process.env, CODEX_API_KEY: process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY || '' },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-
-      child.stdin.write(prompt);
-      child.stdin.end();
-
-      const state: StreamState = { lastAgentMessage: '', turnError: null };
-      const parser = createEventParser(startedAt, state, onProgress);
-      let stderr = '';
-      let settled = false;
-
-      const cleanupTimers = () => {
-        clearTimeout(idleTimer);
-        clearTimeout(maxTimer);
-      };
-
-      const kill = (reason: string) => {
-        if (settled) return;
-        settled = true;
-        cleanupTimers();
-        child.kill('SIGTERM');
-        setTimeout(() => child.kill('SIGKILL'), 5000);
-        reject(new Error(reason));
-      };
-
-      let idleTimer = setTimeout(() => kill('Codex CLI timed out (no output for 5 minutes)'), CodexAgent.IDLE_TIMEOUT);
-      const resetIdle = () => {
-        if (settled) return;
-        clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => kill('Codex CLI timed out (no output for 5 minutes)'), CodexAgent.IDLE_TIMEOUT);
-      };
-      const maxTimer = setTimeout(() => kill('Codex CLI timed out (30 minute maximum exceeded)'), CodexAgent.MAX_TIMEOUT);
-
-      child.stdout.on('data', (data) => { parser.push(data.toString()); resetIdle(); });
-      child.stderr.on('data', (data) => { stderr += data.toString(); resetIdle(); });
-
-      child.on('close', (code) => {
-        cleanupTimers();
-        if (settled) return;
-        settled = true;
-        const detail = state.turnError || stderr.trim() || state.lastAgentMessage || `exit code ${code}`;
-        const runtimeBlocker = codexRuntimeBlocker(detail);
-        if (runtimeBlocker) {
-          reject(new Error(runtimeBlocker));
-          return;
-        }
-        if (code === 0 && !state.turnError) {
-          resolve(state.lastAgentMessage);
-        } else {
-          reject(new Error(`Codex CLI failed: ${detail}`.slice(0, 1500)));
-        }
-      });
-
-      child.on('error', (err) => {
-        cleanupTimers();
-        if (settled) return;
-        settled = true;
-        reject(new Error(`Failed to spawn Codex CLI: ${err.message}`));
-      });
+    const state: StreamState = { lastAgentMessage: '', turnError: null };
+    const parser = createEventParser(startedAt, state, onProgress);
+    let stderr = '';
+    const child = startAgentProcess(this.name, args, {
+      cwd,
+      input: prompt,
+      signal,
+      // Codex authenticates from CODEX_API_KEY for a single exec run; map it to
+      // the bot's existing OPENAI_API_KEY so no separate login is required.
+      env: { ...process.env, CODEX_API_KEY: process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY || '' },
+      onStdout: (data) => parser.push(data),
+      onStderr: (data) => { stderr += data; },
     });
+    const code = await child.completion;
+    const detail = state.turnError || stderr.trim() || state.lastAgentMessage || `exit code ${code}`;
+    const runtimeBlocker = codexRuntimeBlocker(detail);
+    if (runtimeBlocker) throw new Error(runtimeBlocker);
+    if (code === 0 && !state.turnError) return state.lastAgentMessage;
+    throw new Error(`Codex CLI failed: ${detail}`.slice(0, 1500));
   }
 }

@@ -50,7 +50,7 @@ export interface ActivityResult {
  * notifications once a live surface has shown the user the result.
  */
 export interface ActivitySession {
-  ack(): Promise<void>;
+  ack(signal?: AbortSignal): Promise<void>;
   work(progress: CodingProgress): void;
   done(result: ActivityResult): Promise<void>;
   fail(reason: string): Promise<void>;
@@ -131,14 +131,16 @@ class DiscordActivitySession implements ActivitySession {
     return ch && ch.isTextBased() && 'send' in ch ? ch : null;
   }
 
-  async ack(): Promise<void> {
+  async ack(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return;
     const ch = await this.getChannel();
-    if (!ch) return;
+    if (!ch || signal?.aborted) return;
 
     // React on the triggering message when there is one (message-based flows).
     if (this.target.triggerMessageId && 'messages' in ch) {
       try {
         const trigger = await ch.messages.fetch(this.target.triggerMessageId);
+        if (signal?.aborted) return;
         await trigger.react('🐄');
       } catch (err) {
         log.warn('Failed to react to trigger message:', err);
@@ -147,10 +149,12 @@ class DiscordActivitySession implements ActivitySession {
 
     const isDM = ch.isDMBased();
     this.prefix = isDM ? '' : `<@${this.target.userId}> `;
+    if (signal?.aborted) return;
 
     // Guild origin with a configured thinking channel → thread mode.
     if (!isDM && THINKING_CHANNEL_ID) {
-      const thread = await this.openThread();
+      const thread = await this.openThread(signal);
+      if (signal?.aborted) return;
       if (thread) {
         this.thread = thread;
         try {
@@ -158,6 +162,7 @@ class DiscordActivitySession implements ActivitySession {
         } catch (err) {
           log.warn('Failed to post thread card:', err);
         }
+        if (signal?.aborted) return;
         const link = `https://discord.com/channels/${thread.guildId}/${thread.id}`;
         try {
           this.summary = await ch.send(`${this.prefix}🐄 _On it…_ — [watch live ↗](${link})`);
@@ -181,10 +186,10 @@ class DiscordActivitySession implements ActivitySession {
   }
 
   /** Open a per-job thread in the configured thinking channel. */
-  private async openThread(): Promise<ThreadChannel | null> {
+  private async openThread(signal?: AbortSignal): Promise<ThreadChannel | null> {
     try {
       const tc = await this.client.channels.fetch(THINKING_CHANNEL_ID).catch(() => null);
-      if (!tc || tc.type !== ChannelType.GuildText) return null;
+      if (!tc || tc.type !== ChannelType.GuildText || signal?.aborted) return null;
       const name = (this.target.label || 'Coding job').slice(0, 90);
       return await (tc as TextChannel).threads.create({
         name,
