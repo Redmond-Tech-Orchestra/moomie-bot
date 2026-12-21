@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { eventbriteKernelPrelude } from '../src/features/eventbrite/python-kernels.js';
+
+function findPython(): string | null {
+  for (const cmd of [process.env.PYTHON, 'python3', 'python'].filter(Boolean) as string[]) {
+    const probe = spawnSync(cmd, ['-c', 'import sys; print(sys.version_info[0])'], { encoding: 'utf8' });
+    if (probe.status === 0 && probe.stdout.trim() === '3') return cmd;
+  }
+  return null;
+}
+
+const PYTHON = findPython();
+const SNAPSHOT = '2026-06-25T09:18:00Z';
+const NAME = "All the World's a Song: Orchestral Themes Inspired by Shakespeare";
+
+type Json = Record<string, unknown>;
+
+function attendee(id: string, classId: string, className: string, created: string, opts: Json = {}): Json {
+  const price = (opts.price as string) ?? '0.00';
+  const gross = (opts.gross as string) ?? price;
+  const active = opts.active !== false;
+  return {
+    id,
+    order_id: `o${id}`,
+    ticket_class_id: classId,
+    ticket_class_name: className,
+    created,
+    status: active ? 'Attending' : 'Not Attending',
+    refunded: !active,
+    cancelled: false,
+    checked_in: false,
+    costs: { base_price: { major_value: price }, gross: { major_value: gross } },
+  };
+}
+
+function writeEvent(root: string, id: string, start: { utc: string; local: string }, end: string, classes: Json[], rows: Json[], seriesPageviews: number, trafficRetrieved: string): void {
+  const dir = path.join(root, 'events', id);
+  fs.mkdirSync(path.join(dir, 'reports'), { recursive: true });
+  const write = (file: string, data: unknown) => fs.writeFileSync(path.join(dir, file), JSON.stringify(data));
+  write('_meta.json', { event_id: id, event_name: NAME, synced_at: SNAPSHOT, frozen: false });
+  write('event.json', {
+    id,
+    name: { text: NAME },
+    series_id: '900',
+    is_series: true,
+    start: { ...start, timezone: 'America/Los_Angeles' },
+    end: { utc: end },
+  });
+  write('ticket_classes.json', { pagination: {}, ticket_classes: classes });
+  write('attendees.json', { retrieved_at: SNAPSHOT, items: rows });
+  write('orders.json', { items: [] });
+  write('reports/traffic_conversion.json', {
+    retrieved_at: trafficRetrieved,
+    event_id: id,
+    series_id: '900',
+    event_report: { report_event_id: id, totals: { traffic_pageviews: 5, attendee_quantity: rows.length, orders_sold: rows.length } },
+    series_report: { report_event_id: '900', totals: { traffic_pageviews: seriesPageviews } },
+  });
+}
+
+// Mirrors the July 2026 run: same-named free Thursday and paid Saturday dates in one
+// series, each carrying hidden zero-sale placeholder classes, snapshotted 3 weeks out.
+function julySeriesFixture(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'moomie-eventbrite-test-'));
+  const thuRows = [
+    ...Array.from({ length: 5 }, (_, i) => attendee(`t1${i}`, '11', 'General Admission (Free)', '2026-06-01T18:00:00Z')),
+    ...Array.from({ length: 5 }, (_, i) => attendee(`t2${i}`, '11', 'General Admission (Free)', '2026-06-20T18:00:00Z')),
+    ...Array.from({ length: 5 }, (_, i) => attendee(`t3${i}`, '11', 'General Admission (Free)', '2026-06-24T18:00:00Z')),
+    attendee('t40', '11', 'General Admission (Free)', '2026-06-21T18:00:00Z', { active: false }),
+  ];
+  writeEvent(root, '901', { utc: '2026-07-17T02:00:00Z', local: '2026-07-16T19:00:00' }, '2026-07-17T04:00:00Z', [
+    { id: '11', name: 'General Admission (Free)', free: true, hidden: false, quantity_total: 970 },
+    { id: '12', name: 'Premium Admission (Paid)', free: false, hidden: true, quantity_total: 2, cost: { display: '$10.00' } },
+  ], thuRows, 100, '2026-06-24T00:00:00Z');
+
+  writeEvent(root, '902', { utc: '2026-07-18T23:00:00Z', local: '2026-07-18T16:00:00' }, '2026-07-19T01:00:00Z', [
+    { id: '21', name: 'General Admission (Free)', free: true, hidden: true, quantity_total: 1 },
+    { id: '22', name: 'Premium Admission (Paid)', free: false, hidden: false, quantity_total: 200, cost: { display: '$10.00' } },
+    { id: '23', name: 'RTO Reserved', free: true, hidden: true, quantity_total: 150 },
+  ], [
+    attendee('s1', '22', 'Premium Admission (Paid)', '2026-06-10T18:00:00Z', { price: '10.00', gross: '12.51' }),
+    attendee('s2', '22', 'Premium Admission (Paid)', '2026-06-22T18:00:00Z', { price: '10.00', gross: '12.51' }),
+    attendee('s3', '22', 'Premium Admission (Paid)', '2026-06-22T18:00:00Z'),
+    attendee('s4', '23', 'RTO Reserved', '2026-06-22T18:00:00Z'),
+  ], 120, '2026-06-25T00:00:00Z');
+  return root;
+}
+
+function runKernels(dataDir: string, body: string): Json {
+  const script = `${eventbriteKernelPrelude()}\nimport json\nfrom eventbrite_kernels import *\n${body}`;
+  const result = spawnSync(PYTHON!, ['-'], {
+    input: script,
+    encoding: 'utf8',
+    env: { ...process.env, EVENTBRITE_DATA_DIR: dataDir },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout) as Json;
+}
+
+test('series_overview keeps same-named dates apart with local labels', { skip: !PYTHON && 'python3 not available' }, (t) => {
+  const root = julySeriesFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const out = runKernels(root, 'print(json.dumps({"matches": events_matching("shakespeare"), "overview": series_overview("900")}, default=str))');
+
+  const matches = out.matches as Json[];
+  assert.deepEqual(matches.map((m) => m.label), ['Thu Jul 16 7:00pm', 'Sat Jul 18 4:00pm']);
+
+  const overview = out.overview as Json;
+  assert.equal(overview.shared_name, true);
+  assert.equal(overview.parent_archived, false);
+  assert.equal(overview.series_pageviews, 120, 'series page views come from the newest report, counted once');
+  const [thu, sat] = overview.dates as Json[];
+  assert.equal(thu.sells, 'free');
+  assert.equal(thu.registered, 15);
+  assert.equal(thu.not_attending, 1);
+  assert.deepEqual(thu.ignored_placeholder_classes, ['Premium Admission (Paid)']);
+  assert.equal(sat.sells, 'paid');
+  assert.deepEqual(sat.ignored_placeholder_classes, ['General Admission (Free)']);
+
+  const paid = (sat.buckets as Record<string, Json>).paid;
+  assert.equal(paid.registrations, 3, 'a $0 comp on a paid class stays paid');
+  assert.equal(paid.comps, 1);
+  assert.equal(paid.face_value, 20);
+  assert.equal(paid.gross, 25.02);
+  assert.ok(Math.abs((paid.fees as number) - 5.02) < 1e-9);
+});
+
+test('registration_curve does not treat a live snapshot as final', { skip: !PYTHON && 'python3 not available' }, (t) => {
+  const root = julySeriesFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const out = runKernels(root, 'print(json.dumps({"curve": registration_curve("901", "free"), "pace": registrations_by_period("901", days=7, periods=4)}, default=str))');
+
+  const curve = out.curve as Record<string, Json>;
+  assert.equal(curve.ended, false);
+  assert.equal(curve.current, 15);
+  assert.equal(curve.final, null);
+  assert.deepEqual(curve.d28, { count: 5, pct_final: null });
+  assert.deepEqual(curve.d21, { count: null, pct_final: null, future: true });
+  assert.deepEqual(curve.d0, { count: null, pct_final: null, future: true });
+
+  const pace = out.pace as Json[];
+  assert.deepEqual(pace.map((p) => p.count), [5, 0, 0, 10]);
+  assert.equal(pace[3].end_local, '2026-06-25T02:18-07:00');
+});

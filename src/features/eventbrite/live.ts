@@ -47,6 +47,10 @@ interface TicketClass {
 interface ActiveEvent {
   id: string;
   name: string;
+  /** Local start (event timezone). Several dates of one run can share a name; this tells them apart. */
+  start_local: string | null;
+  timezone: string | null;
+  series_id: string | null;
   start_utc: string;
   end_utc: string;
   status: string;
@@ -66,6 +70,8 @@ interface LiveEventSales {
       capacity: number | null;
       remaining: number | null;
       price: string | null;
+      /** Hidden classes with 0 sold are placeholders for tiers this date doesn't sell. */
+      hidden: boolean;
     }>;
   };
   retrieved_at: string;
@@ -75,7 +81,8 @@ interface LiveEventSales {
 interface OrgEventRaw {
   id: string;
   name: { text: string };
-  start: { utc: string };
+  start: { utc: string; local?: string; timezone?: string };
+  series_id?: string;
   end: { utc: string };
   status: string;
   url: string;
@@ -106,6 +113,9 @@ export async function listActiveEvents(): Promise<ActiveEvent[]> {
     return items.map((e) => ({
       id: e.id,
       name: e.name.text,
+      start_local: e.start.local ?? null,
+      timezone: e.start.timezone ?? null,
+      series_id: e.series_id ?? null,
       start_utc: e.start.utc,
       end_utc: e.end.utc,
       status: e.status,
@@ -139,6 +149,9 @@ export async function getLiveSalesForEvent(eventId: string): Promise<LiveEventSa
       event: {
         id: eventBlob.id,
         name: eventBlob.name.text,
+        start_local: eventBlob.start.local ?? null,
+        timezone: eventBlob.start.timezone ?? null,
+        series_id: eventBlob.series_id ?? null,
         start_utc: eventBlob.start.utc,
         end_utc: eventBlob.end.utc,
         status: eventBlob.status,
@@ -156,6 +169,7 @@ export async function getLiveSalesForEvent(eventId: string): Promise<LiveEventSa
           remaining:
             tc.quantity_total != null ? Math.max(0, tc.quantity_total - (tc.quantity_sold ?? 0)) : null,
           price: tc.cost?.display ?? null,
+          hidden: tc.hidden ?? false,
         })),
       },
       retrieved_at: new Date().toISOString(),

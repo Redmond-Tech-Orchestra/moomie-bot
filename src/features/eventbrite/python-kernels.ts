@@ -79,21 +79,131 @@ def money(obj):
         return Decimal("0")
 
 
+DEFAULT_TIMEZONE = "America/Los_Angeles"
+
+
+def utc(value):
+    dt = parse_dt(value)
+    if dt is not None and dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def event_start(event_id, data_dir=None):
     blob = event(event_id, data_dir)
-    return parse_dt((blob.get("start") or {}).get("utc"))
+    return utc((blob.get("start") or {}).get("utc"))
 
 
-def ticket_bucket(attendee):
-    name = (attendee.get("ticket_class_name") or "").lower()
-    gross = money((attendee.get("costs") or {}).get("gross"))
+def event_end(event_id, data_dir=None):
+    blob = event(event_id, data_dir)
+    return utc((blob.get("end") or {}).get("utc")) or event_start(event_id, data_dir)
+
+
+def event_timezone(event_id=None, data_dir=None):
+    if event_id is None:
+        return DEFAULT_TIMEZONE
+    return (event(event_id, data_dir).get("start") or {}).get("timezone") or DEFAULT_TIMEZONE
+
+
+def _event_utc_offset(event_id, data_dir=None):
+    start = event(event_id, data_dir).get("start") or {}
+    local, start_utc = start.get("local"), utc(start.get("utc"))
+    if not local or not start_utc:
+        return None
+    try:
+        return datetime.fromisoformat(local) - start_utc.replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def to_local(value, event_id=None, data_dir=None):
+    """Convert a UTC timestamp to the event's local timezone (Pacific by default)."""
+    dt = utc(value)
+    if dt is None:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.astimezone(ZoneInfo(event_timezone(event_id, data_dir)))
+    except Exception:
+        # No tz database: fall back to the event's own local/UTC offset, else PST.
+        offset = _event_utc_offset(event_id, data_dir) if event_id is not None else None
+        return dt.astimezone(timezone(offset if offset is not None else timedelta(hours=-8)))
+
+
+def local_start(event_id, data_dir=None):
+    return to_local(event_start(event_id, data_dir), event_id, data_dir)
+
+
+def _clock(dt):
+    return f"{dt.hour % 12 or 12}:{dt.minute:02d}{'am' if dt.hour < 12 else 'pm'}"
+
+
+def event_label(event_id, data_dir=None):
+    """Human label that disambiguates same-named dates, e.g. 'Thu Jul 16 7:00pm'."""
+    start = local_start(event_id, data_dir)
+    if start is None:
+        return str(event_id)
+    return f"{start:%a %b} {start.day} {_clock(start)}"
+
+
+def snapshot_time(event_id, data_dir=None):
+    """When the attendee data was pulled; nothing after this moment is in the archive."""
+    blob = load_json(event_dir(event_id, data_dir) / "attendees.json", {}) or {}
+    return utc(blob.get("retrieved_at")) or utc(meta(event_id, data_dir).get("synced_at"))
+
+
+def resolve_as_of(event_id, as_of=None, data_dir=None):
+    """Point in time for an analysis, never later than the archive snapshot."""
+    snap = snapshot_time(event_id, data_dir)
+    as_of_dt = utc(as_of) if as_of else (snap or datetime.now(timezone.utc))
+    if snap and as_of_dt > snap:
+        as_of_dt = snap
+    return as_of_dt
+
+
+def has_ended(event_id, as_of=None, data_dir=None):
+    end = event_end(event_id, data_dir)
+    return bool(end and end <= resolve_as_of(event_id, as_of, data_dir))
+
+
+def ticket_classes(event_id, data_dir=None):
+    blob = load_json(event_dir(event_id, data_dir) / "ticket_classes.json", None)
+    if isinstance(blob, dict):
+        items = blob.get("ticket_classes") or blob.get("items") or []
+    elif isinstance(blob, list):
+        items = blob
+    else:
+        items = event(event_id, data_dir).get("ticket_classes") or []
+    return {str(tc.get("id")): tc for tc in items if tc.get("id") is not None}
+
+
+def ticket_bucket(attendee, ticket_class=None):
+    """Bucket by ticket class definition (free/donation flags), not by what was paid.
+
+    Comps on a paid class stay 'paid'; use is_comp() to separate them. Without a
+    ticket_class, falls back to the attendee's face value (base_price).
+    """
+    name = (attendee.get("ticket_class_name") or (ticket_class or {}).get("name") or "").lower()
     if "reserved" in name:
         return "reserved"
-    if "donation" in name:
+    if (ticket_class or {}).get("donation") or "donation" in name:
         return "donation"
+    if ticket_class is not None:
+        paid = not ticket_class.get("free", False)
+    else:
+        costs = attendee.get("costs") or {}
+        paid = money(costs.get("base_price")) > 0 or money(costs.get("gross")) > 0
     if "ada" in name:
-        return "ada_paid" if gross > 0 else "ada_free"
-    return "paid" if gross > 0 else "free"
+        return "ada_paid" if paid else "ada_free"
+    return "paid" if paid else "free"
+
+
+def is_comp(attendee, ticket_class=None):
+    """A $0 ticket on a paid class (complimentary/promo)."""
+    if ticket_bucket(attendee, ticket_class) not in ("paid", "ada_paid"):
+        return False
+    costs = attendee.get("costs") or {}
+    return money(costs.get("base_price")) == 0 and money(costs.get("gross")) == 0
 
 
 def active_attendees(event_id, data_dir=None):
@@ -105,61 +215,128 @@ def active_attendees(event_id, data_dir=None):
     ]
 
 
+def not_attending(event_id, data_dir=None):
+    active_ids = {row.get("id") for row in active_attendees(event_id, data_dir)}
+    return [row for row in attendees(event_id, data_dir) if row.get("id") not in active_ids]
+
+
+def _bucket_matches(bucket, row_bucket):
+    if bucket in (None, "all"):
+        return True
+    if bucket == "free":
+        return row_bucket in ("free", "ada_free")
+    if bucket == "paid":
+        return row_bucket in ("paid", "ada_paid")
+    if bucket == "paid_or_reserved":
+        return row_bucket in ("paid", "ada_paid", "reserved")
+    return bucket == row_bucket
+
+
 def rows_for_bucket(event_id, bucket, cutoff=None, data_dir=None):
+    """Active rows in a bucket ('free', 'paid', 'paid_or_reserved', 'all', or an exact bucket)."""
+    classes = ticket_classes(event_id, data_dir)
+    cutoff = utc(cutoff)
     rows = []
     for row in active_attendees(event_id, data_dir):
-        created = parse_dt(row.get("created"))
+        created = utc(row.get("created"))
         if cutoff and created and created > cutoff:
             continue
-        row_bucket = ticket_bucket(row)
-        if bucket == "free" and row_bucket in ("free", "ada_free"):
-            rows.append(row)
-        elif bucket == "paid" and row_bucket in ("paid", "ada_paid"):
-            rows.append(row)
-        elif bucket == "paid_or_reserved" and row_bucket in ("paid", "ada_paid", "reserved"):
-            rows.append(row)
-        elif bucket == row_bucket:
+        if _bucket_matches(bucket, ticket_bucket(row, classes.get(str(row.get("ticket_class_id"))))):
             rows.append(row)
     return rows
 
 
 def ticket_bucket_summary(event_id, cutoff=None, data_dir=None):
+    """Per-bucket registrations, check-ins, comps, and money.
+
+    face_value is the ticket price (base_price); fees = gross - face_value
+    (Eventbrite + payment fees + tax). gross is what buyers paid in total.
+    """
+    classes = ticket_classes(event_id, data_dir)
+    cutoff = utc(cutoff)
     counts = Counter()
-    gross = defaultdict(Decimal)
+    comps = Counter()
     checked_in = Counter()
+    gross = defaultdict(Decimal)
+    face = defaultdict(Decimal)
     for row in active_attendees(event_id, data_dir):
-        created = parse_dt(row.get("created"))
+        created = utc(row.get("created"))
         if cutoff and created and created > cutoff:
             continue
-        bucket = ticket_bucket(row)
+        tc = classes.get(str(row.get("ticket_class_id")))
+        bucket = ticket_bucket(row, tc)
+        costs = row.get("costs") or {}
         counts[bucket] += 1
-        gross[bucket] += money((row.get("costs") or {}).get("gross"))
+        gross[bucket] += money(costs.get("gross"))
+        face[bucket] += money(costs.get("base_price"))
+        if is_comp(row, tc):
+            comps[bucket] += 1
         if row.get("checked_in"):
             checked_in[bucket] += 1
     return {
         bucket: {
             "registrations": count,
             "checked_in": checked_in[bucket],
+            "comps": comps[bucket],
+            "face_value": float(face[bucket]),
+            "fees": float(gross[bucket] - face[bucket]),
             "gross": float(gross[bucket]),
         }
         for bucket, count in counts.items()
     }
 
 
-def registration_curve(event_id, bucket="free", marks=(60,45,30,28,21,14,10,7,5,3,1,0), data_dir=None):
+def registration_curve(event_id, bucket="free", marks=(60,45,30,28,21,14,10,7,5,3,1,0), as_of=None, data_dir=None):
+    """Registrations at each t-minus mark, as known at as_of (default: archive snapshot).
+
+    Marks after as_of are returned with count=None and future=True. 'final' is
+    only set once the event has ended; for a live event use 'current'.
+    """
     start = event_start(event_id, data_dir)
-    rows = rows_for_bucket(event_id, bucket, data_dir=data_dir)
+    as_of_dt = resolve_as_of(event_id, as_of, data_dir)
+    ended = has_ended(event_id, as_of_dt, data_dir)
+    rows = rows_for_bucket(event_id, bucket, cutoff=as_of_dt, data_dir=data_dir)
     total = len(rows)
-    created = [(parse_dt(row.get("created")), row) for row in rows]
-    created = [(dt, row) for dt, row in created if dt]
-    out = {"final": total}
+    created = [utc(row.get("created")) for row in rows]
+    created = [dt for dt in created if dt]
+    out = {
+        "as_of": as_of_dt.isoformat() if as_of_dt else None,
+        "ended": ended,
+        "current": total,
+        "final": total if ended else None,
+        "tminus_days_at_as_of": round((start - as_of_dt).total_seconds() / 86400, 1) if start and as_of_dt else None,
+    }
     for mark in marks:
         cutoff = start - timedelta(days=mark) if start else None
-        count = sum(1 for dt, _ in created if cutoff and dt <= cutoff)
-        out[f"d{mark}"] = {"count": count, "pct_final": round(count / total * 100, 1) if total else None}
-    if start and created:
-        leads = sorted((start - dt).total_seconds() / 86400 for dt, _ in created)
+        if cutoff is None or (as_of_dt and cutoff > as_of_dt):
+            out[f"d{mark}"] = {"count": None, "pct_final": None, "future": True}
+            continue
+        count = sum(1 for dt in created if dt <= cutoff)
+        out[f"d{mark}"] = {"count": count, "pct_final": round(count / total * 100, 1) if ended and total else None}
+    if ended and start and created:
+        leads = sorted((start - dt).total_seconds() / 86400 for dt in created)
         out["median_days_before"] = round(leads[len(leads)//2], 1)
+    return out
+
+
+def registrations_by_period(event_id, bucket="all", days=7, periods=8, as_of=None, data_dir=None):
+    """New registrations in consecutive windows ending at as_of, newest last.
+
+    Use this for pace ("+N per week") instead of eyeballing a cumulative curve.
+    Counts rows that are still active; later cancellations are not included.
+    """
+    as_of_dt = resolve_as_of(event_id, as_of, data_dir)
+    created = [utc(row.get("created")) for row in rows_for_bucket(event_id, bucket, cutoff=as_of_dt, data_dir=data_dir)]
+    created = [dt for dt in created if dt]
+    out = []
+    for i in range(periods, 0, -1):
+        end = as_of_dt - timedelta(days=days * (i - 1))
+        begin = end - timedelta(days=days)
+        out.append({
+            "start_local": to_local(begin, event_id, data_dir).isoformat(timespec="minutes"),
+            "end_local": to_local(end, event_id, data_dir).isoformat(timespec="minutes"),
+            "count": sum(1 for dt in created if begin < dt <= end),
+        })
     return out
 
 
@@ -206,21 +383,27 @@ def series_children(event_id, data_dir=None):
 
 
 def series_traffic_totals(event_id, data_dir=None):
+    """Series reach counted once (newest series_report), conversion summed across dates.
+
+    Every child's traffic file carries its own copy of the parent series_report,
+    pulled at different times, so never add those page views together.
+    """
     children = series_children(event_id, data_dir)
     series_id = series_id_for(event_id, data_dir)
     pageviews = 0
     reach_report_event_id = None
     orders_sold = 0
     attendee_quantity = 0
+    newest_series = None
 
     for child in children:
         blob = traffic_conversion(child, data_dir)
         event_report = blob.get("event_report") or {}
         series_report = blob.get("series_report") or {}
-        if series_report and not pageviews:
-            reach = series_report.get("totals") or {}
-            pageviews = int(reach.get("traffic_pageviews") or 0)
-            reach_report_event_id = series_report.get("report_event_id")
+        if series_report:
+            retrieved = utc(blob.get("retrieved_at")) or datetime.min.replace(tzinfo=timezone.utc)
+            if newest_series is None or retrieved > newest_series[0]:
+                newest_series = (retrieved, series_report)
         if event_report:
             conversion = event_report.get("totals") or {}
             orders_sold += int(conversion.get("orders_sold") or 0)
@@ -228,6 +411,10 @@ def series_traffic_totals(event_id, data_dir=None):
         else:
             attendee_quantity += len(active_attendees(child, data_dir))
             orders_sold += sum(1 for order in orders(child, data_dir) if order.get("status") == "placed")
+
+    if newest_series:
+        pageviews = int((newest_series[1].get("totals") or {}).get("traffic_pageviews") or 0)
+        reach_report_event_id = newest_series[1].get("report_event_id")
 
     if not pageviews:
         for child in children:
@@ -251,15 +438,113 @@ def tminus_days(event_id, as_of=None, data_dir=None):
     start = event_start(event_id, data_dir)
     if not start:
         return None
-    as_of_dt = parse_dt(as_of) if as_of else datetime.now(timezone.utc)
-    if as_of_dt.tzinfo is None:
-        as_of_dt = as_of_dt.replace(tzinfo=timezone.utc)
+    as_of_dt = utc(as_of) if as_of else datetime.now(timezone.utc)
     return (start - as_of_dt).total_seconds() / 86400
 
 
 def cutoff_at_tminus(event_id, days_before, data_dir=None):
     start = event_start(event_id, data_dir)
     return start - timedelta(days=days_before) if start else None
+
+
+def events_matching(text, data_dir=None):
+    """Archived events whose name contains text, each with a date label. Sorted by start."""
+    needle = (text or "").lower()
+    out = []
+    for eid in event_ids(data_dir):
+        name = ((event(eid, data_dir).get("name") or {}).get("text")) or meta(eid, data_dir).get("event_name") or ""
+        if needle in name.lower():
+            start = local_start(eid, data_dir)
+            out.append({
+                "event_id": eid,
+                "name": name,
+                "label": event_label(eid, data_dir),
+                "start_local": start.isoformat(timespec="minutes") if start else None,
+                "series_id": event(eid, data_dir).get("series_id"),
+                "frozen": bool(meta(eid, data_dir).get("frozen")),
+            })
+    return sorted(out, key=lambda e: e["start_local"] or "")
+
+
+def _sell_profile(buckets):
+    free = any(b in buckets for b in ("free", "ada_free"))
+    paid = any(b in buckets for b in ("paid", "ada_paid"))
+    if free and paid:
+        return "free and paid"
+    if paid:
+        return "paid"
+    if free:
+        return "free"
+    return "reserved/donation only" if buckets else "no sales"
+
+
+def series_overview(event_or_series_id, as_of=None, data_dir=None):
+    """One entry per date of a multi-date run, so numbers are never merged or mixed up.
+
+    Accepts a child event id or the series id. Each date has a local label
+    (e.g. 'Thu Jul 16 7:00pm'), the ticket tiers it actually sold (hidden
+    zero-sale placeholder classes are listed separately), registrations as of
+    as_of, and its bucket summary. Series page views are counted once.
+    """
+    key = str(event_or_series_id)
+    if (event_dir(key, data_dir) / "_meta.json").exists():
+        series_id = series_id_for(key, data_dir)
+        children = series_children(key, data_dir)
+    else:
+        series_id = key
+        children = [eid for eid in event_ids(data_dir) if event(eid, data_dir).get("series_id") == key] or [key]
+    children = sorted(children, key=lambda eid: event_start(eid, data_dir) or datetime.max.replace(tzinfo=timezone.utc))
+    names = Counter(((event(eid, data_dir).get("name") or {}).get("text")) for eid in children)
+
+    dates = []
+    for eid in children:
+        as_of_dt = resolve_as_of(eid, as_of, data_dir)
+        classes = ticket_classes(eid, data_dir)
+        active = [r for r in active_attendees(eid, data_dir) if not (utc(r.get("created")) and utc(r.get("created")) > as_of_dt)]
+        sold = Counter(str(r.get("ticket_class_id")) for r in active)
+        tiers, placeholders = [], []
+        for tc_id, tc in classes.items():
+            entry = {
+                "ticket_class_id": tc_id,
+                "name": tc.get("name"),
+                "price": (tc.get("cost") or {}).get("display") or ("donation" if tc.get("donation") else "free" if tc.get("free") else None),
+                "bucket": ticket_bucket({"ticket_class_name": tc.get("name")}, tc),
+                "sold": sold.get(tc_id, 0),
+                "capacity": tc.get("quantity_total"),
+                "hidden": bool(tc.get("hidden")),
+            }
+            if entry["sold"] or not entry["hidden"]:
+                tiers.append(entry)
+            else:
+                placeholders.append(entry["name"])
+        buckets = ticket_bucket_summary(eid, cutoff=as_of_dt, data_dir=data_dir)
+        start = local_start(eid, data_dir)
+        dates.append({
+            "event_id": eid,
+            "label": event_label(eid, data_dir),
+            "start_local": start.isoformat(timespec="minutes") if start else None,
+            "as_of": as_of_dt.isoformat() if as_of_dt else None,
+            "ended": has_ended(eid, as_of_dt, data_dir),
+            "tminus_days": round(tminus_days(eid, as_of_dt, data_dir), 1) if event_start(eid, data_dir) else None,
+            "sells": _sell_profile(set(b for b, v in buckets.items() if v["registrations"])),
+            "registered": len(active),
+            "checked_in": sum(1 for r in active if r.get("checked_in")),
+            "not_attending": sum(1 for r in not_attending(eid, data_dir) if not (utc(r.get("created")) and utc(r.get("created")) > as_of_dt)),
+            "tiers": sorted(tiers, key=lambda t: -t["sold"]),
+            "ignored_placeholder_classes": placeholders,
+            "buckets": buckets,
+        })
+
+    traffic = series_traffic_totals(children[0], data_dir) if len(children) > 1 or series_id != children[0] else None
+    return {
+        "series_id": series_id,
+        "shared_name": any(count > 1 for count in names.values()),
+        "parent_archived": (event_dir(series_id, data_dir) / "_meta.json").exists(),
+        "dates": dates,
+        "registered_total": sum(d["registered"] for d in dates),
+        "series_pageviews": traffic["pageviews"] if traffic else None,
+        "note": "Report numbers per date using each date's label; never present one date as the whole run.",
+    }
 `;
 
 export function eventbriteKernelPrelude(): string {
