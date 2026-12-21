@@ -496,8 +496,16 @@ Default analysis behavior for active/upcoming events:
 - Active-status counts use each ticket's current status, so historical counts at a past cutoff
   exclude tickets that were later cancelled.
 
+Standard charts (use these instead of writing matplotlib, so the same question gives the same chart):
+- **Sales pace / velocity / "compare to previous concerts at the same point in time"** →
+  \`chart_sales_pace(concerts, buckets=("all", "paid"), days=60)\`. \`concerts\` takes name fragments
+  (e.g. \`["origins", "shakespeare", "symphonic fantasia", "tchaik"]\`). Keep the defaults unless the user
+  asks otherwise (a specific ticket type → set \`buckets\`; a longer window → \`days\`). Quote the
+  \`at_reference\` and \`velocity_7d_at_reference\` numbers from its returned \`panels\` in your answer, so
+  the text matches the chart. Only hand-write a chart when no standard chart fits the request.
+
 Useful helper imports:
-\`from eventbrite_kernels import event_ids, meta, event, events_matching, series_overview, active_attendees, ticket_classes, ticket_bucket_summary, registration_curve, registrations_by_period, traffic_totals, series_children, series_traffic_totals, tminus_days, cutoff_at_tminus, snapshot_time, to_local, local_start, event_label\`
+\`from eventbrite_kernels import event_ids, meta, event, events_matching, series_overview, sales_pace, chart_sales_pace, active_attendees, ticket_classes, ticket_bucket_summary, registration_curve, registrations_by_period, traffic_totals, series_children, series_traffic_totals, tminus_days, cutoff_at_tminus, snapshot_time, to_local, local_start, event_label\`
 
 Be concise. Don't print enormous dataframes; aggregate first. For raw data
 the user can take away, write a CSV file to the current directory rather

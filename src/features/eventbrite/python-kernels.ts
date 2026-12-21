@@ -545,6 +545,167 @@ def series_overview(event_or_series_id, as_of=None, data_dir=None):
         "series_pageviews": traffic["pageviews"] if traffic else None,
         "note": "Report numbers per date using each date's label; never present one date as the whole run.",
     }
+
+
+def _resolve_concerts(concerts, data_dir=None):
+    """Map ids / name fragments to concerts; dates of one series become one concert."""
+    groups = {}
+    for spec in concerts:
+        spec = str(spec)
+        if (event_dir(spec, data_dir) / "_meta.json").exists():
+            ids = [spec]
+        else:
+            ids = [m["event_id"] for m in events_matching(spec, data_dir)]
+            if not ids:
+                raise ValueError(f"No archived event matches {spec!r}")
+        for eid in ids:
+            key = event(eid, data_dir).get("series_id") or eid
+            groups.setdefault(key, set()).add(eid)
+    out = []
+    for key, ids in groups.items():
+        children = sorted(ids, key=lambda e: event_start(e, data_dir))
+        name = ((event(children[0], data_dir).get("name") or {}).get("text")) or children[0]
+        label = name.split(":")[0].strip()
+        if len(children) > 1:
+            label += " (" + " + ".join(event_label(e, data_dir).rsplit(" ", 1)[0] for e in children) + ")"
+        out.append({"key": key, "label": label, "event_ids": children, "start": event_start(children[0], data_dir)})
+    return sorted(out, key=lambda c: c["start"])
+
+
+def sales_pace(concerts, bucket="all", days=60, as_of=None, data_dir=None):
+    """Cumulative registrations by days before each concert, on one shared axis.
+
+    concerts: event ids or name fragments ('origins', 'shakespeare', ...). All dates
+    of a series are combined into one concert, measured from its first date.
+    bucket: 'all' (every active ticket), 'free', 'paid', 'paid_or_reserved', or an
+    exact bucket. Live concerts stop at their snapshot (or as_of).
+
+    Returns {"reference_tminus", "concerts": [...]}, where each concert has its
+    curve [(days_before, cumulative)], current/final counts, and the count and
+    trailing 7-day velocity at reference_tminus (the newest live concert's
+    current t-minus), i.e. the same-point-in-time comparison.
+    """
+    result = []
+    for c in _resolve_concerts(concerts, data_dir):
+        start = c["start"]
+        as_of_dt = min(resolve_as_of(e, as_of, data_dir) for e in c["event_ids"])
+        created = []
+        for e in c["event_ids"]:
+            created += [utc(r.get("created")) for r in rows_for_bucket(e, bucket, cutoff=as_of_dt, data_dir=data_dir)]
+        created = sorted(dt for dt in created if dt)
+        ended = all(has_ended(e, as_of_dt, data_dir) for e in c["event_ids"])
+        now_tminus = max(0.0, (start - as_of_dt).total_seconds() / 86400)
+        curve = []
+        for d in range(days, -1, -1):
+            if d < now_tminus and not ended:
+                break
+            cutoff = start - timedelta(days=d)
+            curve.append((d, sum(1 for dt in created if dt <= cutoff)))
+        if not ended:
+            curve.append((round(now_tminus, 2), len(created)))
+        result.append({
+            "label": c["label"],
+            "event_ids": c["event_ids"],
+            "ended": ended,
+            "tminus_now": None if ended else round(now_tminus, 1),
+            "current": len(created),
+            "final": len(created) if ended else None,
+            "curve": curve,
+            "_created": created,
+            "_start": start,
+        })
+    live = [c for c in result if not c["ended"]]
+    ref = min((c["tminus_now"] for c in live), default=None)
+    for c in result:
+        if ref is not None:
+            at = c["_start"] - timedelta(days=ref)
+            c["at_reference"] = sum(1 for dt in c["_created"] if dt <= at)
+            c["velocity_7d_at_reference"] = round(sum(1 for dt in c["_created"] if at - timedelta(days=7) < dt <= at) / 7, 1)
+        del c["_created"], c["_start"]
+    return {"bucket": bucket, "days": days, "reference_tminus": ref, "concerts": result}
+
+
+BUCKET_TITLES = {
+    "all": "All active tickets",
+    "free": "Free tickets (incl. free ADA)",
+    "paid": "Paid tickets (incl. paid ADA and comps)",
+    "paid_or_reserved": "Paid + reserved tickets",
+    "reserved": "Reserved / holds",
+    "donation": "Donation tickets",
+}
+
+
+def chart_sales_pace(concerts, buckets=("all",), days=60, as_of=None, filename=None, data_dir=None):
+    """Standard ticket-pace comparison chart. Use this instead of hand-written matplotlib.
+
+    One panel per bucket, x = days before concert (60 -> 0, time flows right), y =
+    cumulative active registrations. Each concert keeps the same color everywhere.
+    Live concerts are solid lines ending at a dot at today's t-minus; a dashed
+    vertical line marks that point and the legend shows each concert's count there.
+    Saves a PNG in cwd and returns {"file", "panels": {bucket: sales_pace(...)}}.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    if isinstance(buckets, str):
+        buckets = (buckets,)
+    panels = {b: sales_pace(concerts, b, days, as_of, data_dir) for b in buckets}
+    first = panels[buckets[0]]
+    # Color by recency rank among all archived concerts, so a concert keeps its color across
+    # charts and recent concerts get the strongest colors.
+    all_keys = []
+    for eid in sorted(event_ids(data_dir), key=lambda e: event_start(e, data_dir) or datetime.min.replace(tzinfo=timezone.utc), reverse=True):
+        key = event(eid, data_dir).get("series_id") or eid
+        if key not in all_keys:
+            all_keys.append(key)
+    colors = plt.get_cmap("tab20").colors
+    color_of = {}
+    for c in first["concerts"]:
+        key = event(c["event_ids"][0], data_dir).get("series_id") or c["event_ids"][0]
+        i = all_keys.index(key)
+        color_of[c["label"]] = colors[((i % 10) * 2 + (i // 10) % 2) % len(colors)]
+
+    fig, axes = plt.subplots(len(buckets), 1, figsize=(10, 4.2 * len(buckets)), sharex=True, squeeze=False)
+    for ax, b in zip(axes[:, 0], buckets):
+        data = panels[b]
+        ref = data["reference_tminus"]
+        for c in data["concerts"]:
+            xs = [p[0] for p in c["curve"]]
+            ys = [p[1] for p in c["curve"]]
+            if ref is not None:
+                tag = f"{c['at_reference']:,} at T-{ref:g}"
+            else:
+                tag = f"{c['final']:,} final"
+            if not c["ended"]:
+                tag += " (live)"
+            ax.plot(xs, ys, color=color_of.get(c["label"]), linewidth=2.4 if not c["ended"] else 1.6,
+                    alpha=1.0 if not c["ended"] else 0.85, label=f"{c['label']}: {tag}")
+            if not c["ended"] and xs:
+                ax.plot([xs[-1]], [ys[-1]], "o", color=color_of.get(c["label"]))
+        if ref is not None:
+            ax.axvline(ref, color="0.4", linestyle="--", linewidth=1)
+            ax.annotate(f"today: T-{ref:g}", (ref, 1), xycoords=("data", "axes fraction"),
+                        xytext=(4, -12), textcoords="offset points", fontsize=8, color="0.3")
+        ax.set_title(BUCKET_TITLES.get(b, b), fontsize=11, loc="left")
+        ax.set_ylabel("Cumulative registrations")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8, loc="upper left")
+        ax.set_xlim(days, 0)
+        ax.set_ylim(bottom=0)
+    axes[-1, 0].set_xlabel("Days before concert")
+    as_of_text = to_local(max(resolve_as_of(e, as_of, data_dir) for c in first["concerts"] for e in c["event_ids"])).strftime("%b %d, %Y %I:%M %p %Z")
+    height = fig.get_figheight()
+    fig.suptitle("Ticket sales pace by days before concert", fontsize=13, x=0.01, y=1 - 0.08 / height, ha="left", va="top")
+    fig.text(0.01, 1 - 0.38 / height, f"Active registrations (refunds/cancellations excluded). Data as of {as_of_text}. Multi-date runs are combined from their first date.",
+             fontsize=8, color="0.35", ha="left", va="top")
+    fig.subplots_adjust(left=0.08, right=0.985, bottom=0.6 / height, top=1 - 0.95 / height, hspace=0.25)
+    if not filename:
+        slug = "-vs-".join(c["label"].split(" (")[0].lower().replace(" ", "-").replace("'", "")[:24] for c in first["concerts"])
+        filename = f"sales-pace-{slug}.png"
+    fig.savefig(filename, dpi=150, metadata={"Software": None})
+    plt.close(fig)
+    return {"file": filename, "panels": panels}
 `;
 
 export function eventbriteKernelPrelude(): string {

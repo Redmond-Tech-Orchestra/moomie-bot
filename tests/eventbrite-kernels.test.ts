@@ -147,3 +147,19 @@ test('registration_curve does not treat a live snapshot as final', { skip: !PYTH
   assert.deepEqual(pace.map((p) => p.count), [5, 0, 0, 10]);
   assert.equal(pace[3].end_local, '2026-06-25T02:18-07:00');
 });
+
+test('sales_pace combines a series into one concert and compares at the live t-minus', { skip: !PYTHON && 'python3 not available' }, (t) => {
+  const root = julySeriesFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const out = runKernels(root, 'print(json.dumps(sales_pace(["shakespeare"], "all", days=30), default=str))');
+
+  assert.equal(out.reference_tminus, 21.7);
+  const [run] = out.concerts as Json[];
+  assert.equal(run.label, "All the World's a Song (Thu Jul 16 + Sat Jul 18)");
+  assert.equal(run.current, 19);
+  assert.equal(run.final, null);
+  assert.equal(run.at_reference, 19);
+  const curve = run.curve as Array<[number, number]>;
+  assert.deepEqual(curve[0], [30, 6]);
+  assert.ok(curve.every(([d]) => d >= 21.7), 'a live curve stops at the snapshot instead of flattening to day 0');
+});
