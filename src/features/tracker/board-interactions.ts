@@ -8,7 +8,7 @@ import {
   type StringSelectMenuInteraction,
 } from '../../adapters/index.js';
 import { getDb } from '../../db.js';
-import { markItemDone, type TrackerItem } from './store.js';
+import { isClosedItemStatus, markItemDone, type TrackerItem } from './store.js';
 import { createLogger } from '../../logger.js';
 
 const log = createLogger('BoardActions');
@@ -106,8 +106,8 @@ export async function handleBoardSelect(interaction: StringSelectMenuInteraction
       skipped.push({ id, reason: 'not found' });
       continue;
     }
-    if (row.status === 'done') {
-      skipped.push({ id, reason: 'already done' });
+    if (isClosedItemStatus(row.status)) {
+      skipped.push({ id, reason: `already ${row.status}` });
       continue;
     }
     markItemDone(id);

@@ -11,12 +11,20 @@ import {
   getOpenItemsForEvent,
   getEventByChannelId,
   getAllOpenItems,
+  getItemById,
   createItem,
   markItemDone,
+  setItemsThread,
   updateItemDescription,
   type TrackerEvent,
   type TrackerItem,
 } from './store.js';
+import {
+  planTrackingPosts,
+  type ClosedItemResult,
+  type SavedItemResult,
+  type TrackingPost,
+} from './tracking-summary.js';
 
 // ─── Configuration ───────────────────────────────────────────────────────────
 
@@ -24,11 +32,12 @@ const QUIET_GAP_MS = 2 * 60 * 60 * 1000;          // 2 hours of silence triggers
 const MIN_MESSAGES = 1;                        // Process any non-empty burst
 const MAX_BUFFER = 50;                         // Oldest messages roll off past this
 const RATE_LIMIT_MS = 60 * 60 * 1000;         // Max 1 extraction per channel per hour
-const CONFIRMATION_TIMEOUT_MS = 24 * 60 * 60 * 1000; // 24 hours to respond
+const THREAD_AUTO_ARCHIVE_MINUTES = 1440;
 
 // ─── In-Memory Buffers ──────────────────────────────────────────────────────
 
 interface BufferedMessage {
+  messageId: string;
   authorName: string;
   authorId: string;
   content: string;
@@ -44,18 +53,6 @@ interface ChannelBuffer {
 
 const buffers = new Map<string, ChannelBuffer>();
 
-// Track pending extractions awaiting confirmation
-interface PendingExtraction {
-  messageId: string;
-  channelId: string;
-  items: ExtractedItem[];
-  completions: ExtractedCompletion[];
-  matchedCompletions: { completion: ExtractedCompletion; item: TrackerItem }[];
-  timer: ReturnType<typeof setTimeout>;
-}
-
-const pendingExtractions = new Map<string, PendingExtraction>(); // keyed by bot message ID
-
 let discordClient: Client;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -68,6 +65,7 @@ interface ExtractedItem {
   deadline: string | null;
   confidence: 'confident' | 'needs_clarification';
   question: string | null;
+  source_line: number | null;
 }
 
 interface ExtractedCompletion {
@@ -75,6 +73,7 @@ interface ExtractedCompletion {
   item_id: number | null;
   owner: string | null;
   evidence: string;
+  source_line: number | null;
 }
 
 interface ExtractedNudge {
@@ -98,6 +97,7 @@ const extractedItemSchema = z.object({
   deadline: z.string().nullable(),
   confidence: z.enum(['confident', 'needs_clarification']),
   question: z.string().nullable(),
+  source_line: z.number().nullable(),
 });
 
 const extractedCompletionSchema = z.object({
@@ -105,6 +105,7 @@ const extractedCompletionSchema = z.object({
   item_id: z.number().nullable(),
   owner: z.string().nullable(),
   evidence: z.string(),
+  source_line: z.number().nullable(),
 });
 
 const extractedNudgeSchema = z.object({
@@ -128,36 +129,6 @@ export function registerConversationWatcher(client: Client): void {
   client.on('messageCreate', (message) => {
     if (!shouldBuffer(message)) return;
     bufferMessage(message);
-  });
-
-  // Handle reactions on extraction messages
-  client.on('messageReactionAdd', async (reaction, user) => {
-    if (user.bot) return;
-    // Fetch partial reactions
-    if (reaction.partial) {
-      try { await reaction.fetch(); } catch { return; }
-    }
-
-    const pending = pendingExtractions.get(reaction.message.id);
-    if (!pending) return;
-
-    const emoji = reaction.emoji.name;
-    if (emoji === '✅') {
-      await confirmExtraction(pending, client);
-    } else if (emoji === '❌') {
-      await dismissExtraction(pending, client);
-    }
-  });
-
-  // Handle replies to extraction messages
-  client.on('messageCreate', async (message) => {
-    if (message.author.bot) return;
-    if (!message.reference?.messageId) return;
-
-    const pending = pendingExtractions.get(message.reference.messageId);
-    if (!pending) return;
-
-    await handleReply(pending, message, client);
   });
 
   log.info('Conversation watcher registered');
@@ -199,6 +170,7 @@ function bufferMessage(message: Message): void {
   }
 
   buf.messages.push({
+    messageId: message.id,
     authorName: message.member?.displayName ?? message.author.username,
     authorId: message.author.id,
     content: message.content,
@@ -263,10 +235,11 @@ async function processConversation(channelId: string, messages: BufferedMessage[
   const eventsContext = buildEventsContext(events);
   const openItemsContext = buildOpenItemsContext(events);
 
-  // Build transcript
-  const transcript = messages.map((m) => {
+  // Build transcript. Lines are numbered so the extractor can point at the
+  // message each item came from.
+  const transcript = messages.map((m, i) => {
     const replyTag = m.replyTo ? ` [reply to ${m.replyTo}]` : '';
-    return `[${m.timestamp.toISOString()}] ${m.authorName}${replyTag}: ${m.content}`;
+    return `L${i + 1} [${m.timestamp.toISOString()}] ${m.authorName}${replyTag}: ${m.content}`;
   }).join('\n');
 
   // Resolve channel name for audit context
@@ -306,7 +279,7 @@ async function processConversation(channelId: string, messages: BufferedMessage[
   const nudges = result.nudges ?? [];
   const hasTrackableContent = result.items.length > 0 || matchedCompletions.length > 0;
 
-  // If we only have nudges (no items/completions), just post the nudge — no reactions needed
+  // If we only have nudges (no items/completions), just post the nudge
   if (!hasTrackableContent && nudges.length > 0) {
     const nudgeMessage = formatNudges(nudges, nameToId);
     if (nudgeMessage) {
@@ -329,28 +302,103 @@ async function processConversation(channelId: string, messages: BufferedMessage[
     return;
   }
 
-  // Build the full extraction message (items + completions + nudges)
-  const extractionMessage = formatExtraction(result.items, matchedCompletions, nudges, nameToId);
-  if (!extractionMessage) return;
+  // Record everything right away; corrections happen by replying in plain language.
+  const saved = await saveItemsWithDedup(result.items, events, channelId, messages);
 
+  const closed: ClosedItemResult[] = [];
+  const closedIds = new Set<number>();
+  for (const { completion, item } of matchedCompletions) {
+    if (closedIds.has(item.id)) continue;
+    closedIds.add(item.id);
+    markItemDone(item.id);
+    closed.push({
+      itemId: item.id,
+      description: item.description,
+      anchorMessageId: messageIdForLine(messages, completion.source_line),
+    });
+  }
+
+  const nudgeMessage = formatNudges(nudges, nameToId);
+  const plan = planTrackingPosts(saved, closed, nudgeMessage ? [nudgeMessage] : []);
+  if (plan.channel && nudgeMessage) {
+    for (const [, id] of nudgeMessage.matchAll(/<@(\d+)>/g)) {
+      if (!plan.channel.mentionIds.includes(id)) plan.channel.mentionIds.push(id);
+    }
+  }
+  await postTrackingPlan(channel, plan);
+
+  const created = saved.filter((s) => s.outcome === 'created').length;
+  const dupes = saved.filter((s) => s.outcome === 'duplicate').length;
+  const updated = saved.filter((s) => s.outcome === 'updated').length;
+  const unsure = saved.filter((s) => s.outcome === 'created' && s.question).length;
+  const summary = `tracked: ${created} created (${unsure} unsure), ${dupes} dupes, ${updated} updated, ${closed.length} closed, ${plan.threads.length} thread posts`;
+  log.audit({
+    type: 'outcome',
+    channel_id: channelId,
+    channel_name: channelName,
+    result: summary,
+    input_summary: `${result.items.length} items, ${result.completions.length} completions extracted`,
+    output_json: JSON.stringify({ saved: saved.map((s) => ({ outcome: s.outcome, item_id: s.itemId })), closed: closed.map((c) => c.itemId) }),
+  });
+  log.info(`${summary} in ${channelName ?? channelId}`);
+}
+
+/** Map a 1-based transcript line number from the extractor back to its Discord message. */
+function messageIdForLine(messages: BufferedMessage[], line: number | null | undefined): string | null {
+  if (!line || !Number.isInteger(line)) return null;
+  return messages[line - 1]?.messageId ?? null;
+}
+
+async function postTrackingPlan(
+  channel: TextChannel,
+  plan: { threads: TrackingPost[]; channel: TrackingPost | null },
+): Promise<void> {
+  const fallbackLines: string[] = [];
+  const fallbackMentions: string[] = [];
+
+  for (const post of plan.threads) {
+    const thread = post.anchorMessageId ? await openThread(channel, post.anchorMessageId, post.threadName) : null;
+    if (!thread) {
+      fallbackLines.push(...post.lines);
+      fallbackMentions.push(...post.mentionIds);
+      continue;
+    }
+    try {
+      await thread.send({
+        content: post.lines.join('\n'),
+        flags: sendFlags(),
+        allowedMentions: { users: post.mentionIds },
+      });
+      setItemsThread(post.itemIds, thread.id);
+    } catch (err) {
+      log.warn(`Could not post tracking summary in thread ${thread.id}:`, err);
+      fallbackLines.push(...post.lines);
+      fallbackMentions.push(...post.mentionIds);
+    }
+  }
+
+  const lines = [...fallbackLines, ...(plan.channel?.lines ?? [])];
+  if (lines.length === 0) return;
   try {
-    const sent = await channel.send({ content: extractionMessage, flags: sendFlags() });
-    await sent.react('✅');
-    await sent.react('❌');
-
-    // Set up timeout for auto-resolution
-    const timer = setTimeout(() => autoResolve(sent.id), CONFIRMATION_TIMEOUT_MS);
-
-    pendingExtractions.set(sent.id, {
-      messageId: sent.id,
-      channelId,
-      items: result.items,
-      completions: result.completions,
-      matchedCompletions,
-      timer,
+    await channel.send({
+      content: lines.join('\n'),
+      flags: sendFlags(),
+      allowedMentions: { users: [...new Set([...fallbackMentions, ...(plan.channel?.mentionIds ?? [])])] },
     });
   } catch (err) {
-    log.error(`Failed to post extraction in ${channelId}:`, err);
+    log.error(`Failed to post tracking summary in ${channel.id}:`, err);
+  }
+}
+
+/** Reuse the message's thread, or start one. Returns null when threading isn't possible. */
+async function openThread(channel: TextChannel, messageId: string, name: string) {
+  try {
+    const message = await channel.messages.fetch(messageId);
+    if (message.thread) return message.thread;
+    return await message.startThread({ name: name || 'Tracked items', autoArchiveDuration: THREAD_AUTO_ARCHIVE_MINUTES });
+  } catch (err) {
+    log.warn(`Could not open tracking thread on message ${messageId}:`, err);
+    return null;
   }
 }
 
@@ -520,34 +568,47 @@ async function dedupItems(
 
 /**
  * Save items with dedup — skips duplicates, merges updates, inserts new.
+ * Returns one result per item so the summary can name every item it touched,
+ * including the existing item a duplicate was matched to.
  */
 async function saveItemsWithDedup(
   items: ExtractedItem[],
   events: TrackerEvent[],
   channelId: string,
-): Promise<{ inserted: number; skipped: number; updated: number }> {
+  messages: BufferedMessage[],
+): Promise<SavedItemResult[]> {
   const results = await dedupItems(items);
-  let inserted = 0, skipped = 0, updated = 0;
+  const saved: SavedItemResult[] = [];
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const result = results.find((r) => r.new_index === i);
     const verdict = result?.verdict ?? 'new';
+    const anchorMessageId = messageIdForLine(messages, item.source_line);
+    const base = {
+      ownerName: item.owner,
+      ownerId: item.owner_id,
+      anchorMessageId,
+    };
 
-    if (verdict === 'duplicate') {
-      skipped++;
+    // A duplicate must point at an open item (the only ones dedup was shown);
+    // otherwise keep the new item rather than silently dropping it.
+    const matched = result?.existing_id ? getItemById(result.existing_id) : undefined;
+    const existing = matched?.status === 'open' ? matched : undefined;
+
+    if (verdict === 'duplicate' && existing) {
+      saved.push({ ...base, outcome: 'duplicate', itemId: existing.id, description: existing.description, question: null });
       continue;
     }
 
-    if (verdict === 'update' && result?.existing_id && result.merged_description) {
-      updateItemDescription(result.existing_id, result.merged_description);
-      updated++;
+    if (verdict === 'update' && existing && result?.merged_description) {
+      updateItemDescription(existing.id, result.merged_description);
+      saved.push({ ...base, outcome: 'updated', itemId: existing.id, description: result.merged_description, question: null });
       continue;
     }
 
-    // verdict === 'new' or fallback
     const event = resolveEventForChannel(item.event, events, channelId);
-    createItem({
+    const id = createItem({
       event_id: event?.id ?? null,
       description: item.description,
       owner_id: item.owner_id ?? undefined,
@@ -556,11 +617,18 @@ async function saveItemsWithDedup(
       source: 'extracted',
       source_channel: channelId,
       source_date: new Date().toISOString().slice(0, 10),
+      source_message_id: anchorMessageId ?? undefined,
     });
-    inserted++;
+    saved.push({
+      ...base,
+      outcome: 'created',
+      itemId: id,
+      description: item.description,
+      question: item.confidence === 'needs_clarification' ? item.question : null,
+    });
   }
 
-  return { inserted, skipped, updated };
+  return saved;
 }
 
 // ─── Item Matching ──────────────────────────────────────────────────────────
@@ -610,57 +678,6 @@ function findCompletionMatch(
 
 // ─── Message Formatting ─────────────────────────────────────────────────────
 
-function formatExtraction(
-  items: ExtractedItem[],
-  matchedCompletions: { completion: ExtractedCompletion; item: TrackerItem }[],
-  nudges: ExtractedNudge[],
-  nameToId: Map<string, string>,
-): string | null {
-  const parts: string[] = [];
-
-  if (items.length > 0) {
-    parts.push('📋 I noticed some action items from this conversation:\n');
-    items.forEach((item, i) => {
-      const owner = item.owner ? `@${item.owner}` : 'unassigned';
-      const event = item.event ? ` → ${item.event}` : '';
-      const marker = item.confidence === 'confident' ? '✓' : '?';
-      parts.push(`${i + 1}. ${item.description} (${owner}${event}) ${marker}`);
-    });
-
-    const questions = items
-      .filter((item) => item.confidence === 'needs_clarification' && item.question)
-      .map((_item) => `• #${items.indexOf(_item) + 1}: ${_item.question}`);
-
-    if (questions.length > 0) {
-      parts.push('\nQuestions:');
-      parts.push(...questions);
-    }
-  }
-
-  if (matchedCompletions.length > 0) {
-    if (parts.length > 0) parts.push('');
-    parts.push('✅ These tracked items look completed:\n');
-    matchedCompletions.forEach(({ completion, item }) => {
-      parts.push(`• "${item.description}" — ${completion.evidence}`);
-    });
-  }
-
-  if (nudges.length > 0) {
-    if (parts.length > 0) parts.push('');
-    for (const nudge of nudges) {
-      const mentions = resolveMentions(nudge.mentions, nameToId);
-      parts.push(`💬 ${nudge.message}${mentions}`);
-    }
-  }
-
-  if (parts.length === 0) return null;
-
-  if (items.length > 0 || matchedCompletions.length > 0) {
-    parts.push('\nReact ✅ to confirm all, ❌ to dismiss, or reply to correct.');
-  }
-  return parts.join('\n');
-}
-
 function formatNudges(nudges: ExtractedNudge[], nameToId: Map<string, string>): string | null {
   if (nudges.length === 0) return null;
 
@@ -683,7 +700,7 @@ function resolveMentions(names: string[] | null | undefined, nameToId: Map<strin
   return resolved.length > 0 ? ' ' + resolved.join(' ') : '';
 }
 
-// ─── Confirmation Handling ──────────────────────────────────────────────────
+// ─── Event Resolution ───────────────────────────────────────────────────────
 
 function resolveEvent(eventName: string | null, events: TrackerEvent[]): TrackerEvent | null {
   if (!eventName) return null;
@@ -706,127 +723,4 @@ function resolveTrackerLaneForChannel(channelId: string): TrackerEvent | null {
   if (!parentId || TRACKER_IGNORED_CHANNEL_IDS.includes(parentId)) return null;
 
   return getEventByChannelId(parentId) ?? null;
-}
-
-async function confirmExtraction(pending: PendingExtraction, _client: Client): Promise<void> {
-  clearTimeout(pending.timer);
-  const events = getActiveEvents();
-
-  // Save items with dedup check
-  const { inserted, skipped, updated } = await saveItemsWithDedup(pending.items, events, pending.channelId);
-
-  // Mark completions as done
-  for (const { item } of pending.matchedCompletions) {
-    markItemDone(item.id);
-  }
-
-  // Edit the message to show confirmed
-  try {
-    const channel = await _client.channels.fetch(pending.channelId) as TextChannel | null;
-    if (channel) {
-      const msg = await channel.messages.fetch(pending.messageId);
-      let note = '\n\n*✅ Confirmed and tracked.';
-      if (skipped > 0 || updated > 0) {
-        note += ` (${inserted} new, ${skipped} dupes skipped, ${updated} updated)`;
-      }
-      note += '*';
-      await msg.edit(msg.content + note);
-    }
-  } catch { /* best effort */ }
-
-  pendingExtractions.delete(pending.messageId);
-
-  const channelName = (_client.channels.cache.get(pending.channelId) as TextChannel | undefined)?.name;
-  log.audit({
-    type: 'outcome',
-    channel_id: pending.channelId,
-    channel_name: channelName,
-    result: `confirmed: ${inserted} inserted, ${skipped} skipped, ${updated} updated, ${pending.matchedCompletions.length} completions`,
-    input_summary: `${pending.items.length} items, ${pending.completions.length} completions proposed`,
-  });
-
-  log.info(`Extraction confirmed: ${inserted} inserted, ${skipped} skipped, ${updated} updated, ${pending.matchedCompletions.length} completions`);
-}
-
-async function dismissExtraction(pending: PendingExtraction, _client: Client): Promise<void> {
-  clearTimeout(pending.timer);
-
-  try {
-    const channel = await _client.channels.fetch(pending.channelId) as TextChannel | null;
-    if (channel) {
-      const msg = await channel.messages.fetch(pending.messageId);
-      await msg.edit(msg.content + '\n\n*❌ Dismissed.*');
-    }
-  } catch { /* best effort */ }
-
-  pendingExtractions.delete(pending.messageId);
-
-  const channelName = (_client.channels.cache.get(pending.channelId) as TextChannel | undefined)?.name;
-  log.audit({
-    type: 'outcome',
-    channel_id: pending.channelId,
-    channel_name: channelName,
-    result: `dismissed: ${pending.items.length} items, ${pending.matchedCompletions.length} completions rejected`,
-  });
-
-  log.info('Extraction dismissed');
-}
-
-async function handleReply(pending: PendingExtraction, reply: Message, _client: Client): Promise<void> {
-  // For now, treat any reply as acknowledgment — user can correct inline
-  // Future: parse corrections like "1 is for fall concert", "2 yes that's me"
-  const content = reply.content.toLowerCase().trim();
-
-  if (content === 'dismiss' || content === 'cancel' || content === 'no') {
-    await dismissExtraction(pending, _client);
-    return;
-  }
-
-  // Otherwise treat as confirmation
-  await confirmExtraction(pending, _client);
-}
-
-async function autoResolve(messageId: string): Promise<void> {
-  const pending = pendingExtractions.get(messageId);
-  if (!pending) return;
-
-  const events = getActiveEvents();
-
-  // Auto-track only confident items, with dedup
-  const confidentItems = pending.items.filter((i) => i.confidence === 'confident');
-  const { inserted, skipped, updated } = await saveItemsWithDedup(confidentItems, events, pending.channelId);
-
-  // Auto-mark confident completions
-  for (const { item } of pending.matchedCompletions) {
-    markItemDone(item.id);
-  }
-
-  // Edit message
-  try {
-    const channel = await discordClient.channels.fetch(pending.channelId) as TextChannel | null;
-    if (channel) {
-      const msg = await channel.messages.fetch(pending.messageId);
-      const ambiguousCount = pending.items.filter((i) => i.confidence === 'needs_clarification').length;
-      let note = `\n\n*Auto-tracked ${inserted} confident item(s) after 24h.`;
-      if (skipped > 0) note += ` ${skipped} dupe(s) skipped.`;
-      if (updated > 0) note += ` ${updated} updated.`;
-      if (ambiguousCount > 0) note += ` ${ambiguousCount} ambiguous item(s) dropped.`;
-      note += '*';
-      await msg.edit(msg.content + note);
-    }
-  } catch { /* best effort */ }
-
-  pendingExtractions.delete(messageId);
-
-  const ambiguousCount = pending.items.length - confidentItems.length;
-  const channelName = (discordClient.channels.cache.get(pending.channelId) as TextChannel | undefined)?.name;
-  log.audit({
-    type: 'outcome',
-    channel_id: pending.channelId,
-    channel_name: channelName,
-    result: `auto-resolved: ${inserted} inserted, ${skipped} skipped, ${updated} updated, ${ambiguousCount} ambiguous dropped`,
-    input_summary: `${pending.items.length} items proposed (${confidentItems.length} confident, ${ambiguousCount} ambiguous)`,
-  });
-
-  log.info(`Auto-resolved: ${inserted} inserted, ${skipped} skipped, ${updated} updated, ${confidentItems.length - inserted - skipped - updated} dropped`);
 }

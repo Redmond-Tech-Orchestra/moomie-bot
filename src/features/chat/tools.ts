@@ -11,8 +11,12 @@ import {
   getAllEvents,
   getEventById,
   getItemsForEvent,
+  getItemById,
   createItem,
   markItemDone,
+  markItemDismissed,
+  confirmEvent,
+  updateEvent,
   updateItemDescription,
   getOwnersForItemIds,
   setItemOwners,
@@ -35,14 +39,41 @@ const log = createLogger('Chat');
 export const toolDeclarations = [
   {
     name: 'query_items',
-    description: 'Search tracked action items. Returns open items, optionally filtered by event or keyword.',
+    description: 'Look up tracked action items. Pass item_id to fetch one item by its ID in any status (numbers like "209" or "#209" are item IDs). Otherwise returns items filtered by event, keyword, or status (open by default).',
     parameters: {
       type: 'object',
       properties: {
+        item_id: { type: 'number', description: 'Fetch this exact item ID, whatever its status' },
         event_id: { type: 'number', description: 'Filter by event ID' },
         keyword: { type: 'string', description: 'Filter items whose description contains this keyword (case-insensitive)' },
-        status: { type: 'string', enum: ['open', 'done', 'stale'], description: 'Filter by status. Defaults to open.' },
+        status: { type: 'string', enum: ['open', 'done', 'stale', 'dismissed'], description: 'Filter by status. Defaults to open.' },
       },
+    },
+  },
+  {
+    name: 'dismiss_item',
+    description: 'Dismiss an item that should not have been tracked (not a real task, a duplicate, or a mistake). Hides it from the board but keeps it for history. Only use when the user explicitly says so.',
+    parameters: {
+      type: 'object',
+      properties: {
+        item_id: { type: 'number', description: 'The ID of the item to dismiss' },
+      },
+      required: ['item_id'],
+    },
+  },
+  {
+    name: 'update_event',
+    description: 'Confirm or correct a board event, e.g. when someone replies to Moomie\'s "is this <event> on <date>?" question for a new channel. Set confirmed to true when the user agrees; pass name/date fields only when they give corrections.',
+    parameters: {
+      type: 'object',
+      properties: {
+        event_id: { type: 'number', description: 'The event ID (shown as "event #N" in Moomie\'s question)' },
+        name: { type: 'string', description: 'Corrected event name' },
+        date: { type: 'string', description: 'Corrected start date (YYYY-MM-DD)' },
+        end_date: { type: 'string', description: 'Corrected end date for multi-day events (YYYY-MM-DD)' },
+        confirmed: { type: 'boolean', description: 'Mark the event as confirmed. Defaults to true.' },
+      },
+      required: ['event_id'],
     },
   },
   {
@@ -286,6 +317,8 @@ interface ToolCallContext {
 export async function executeTool(name: string, args: Record<string, unknown>, ctx: ToolCallContext): Promise<string> {
   switch (name) {
     case 'query_items': return queryItems(args);
+    case 'dismiss_item': return dismissItem(args);
+    case 'update_event': return updateEventTool(args);
     case 'resolve_item': return resolveItem(args);
     case 'update_item': return updateItem(args);
     case 'create_item': return createItemTool(args, ctx);
@@ -313,9 +346,20 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
 
 const toolSchemas: Record<string, z.ZodTypeAny> = {
   query_items: z.object({
+    item_id: z.number().optional().describe('Fetch this exact item ID, whatever its status'),
     event_id: z.number().optional().describe('Filter by event ID'),
     keyword: z.string().optional().describe('Filter items whose description contains this keyword (case-insensitive)'),
-    status: z.enum(['open', 'done', 'stale']).optional().describe('Filter by status. Defaults to open.'),
+    status: z.enum(['open', 'done', 'stale', 'dismissed']).optional().describe('Filter by status. Defaults to open.'),
+  }),
+  dismiss_item: z.object({
+    item_id: z.number().describe('The ID of the item to dismiss'),
+  }),
+  update_event: z.object({
+    event_id: z.number().describe('The event ID (shown as "event #N" in Moomie\'s question)'),
+    name: z.string().optional().describe('Corrected event name'),
+    date: z.string().optional().describe('Corrected start date (YYYY-MM-DD)'),
+    end_date: z.string().optional().describe('Corrected end date for multi-day events (YYYY-MM-DD)'),
+    confirmed: z.boolean().optional().describe('Mark the event as confirmed. Defaults to true.'),
   }),
   resolve_item: z.object({
     item_id: z.number().describe('The ID of the item to resolve'),
@@ -421,13 +465,20 @@ export function buildChatTools(ctx: ToolCallContext): Record<string, Tool> {
 // ─── Tool Implementations ────────────────────────────────────────────────────
 
 function queryItems(args: Record<string, unknown>): string {
+  const itemId = args.item_id as number | undefined;
+  if (itemId) {
+    const item = getItemById(itemId);
+    if (!item) return JSON.stringify({ items: [], message: `No item #${itemId} exists.` });
+    return JSON.stringify({ items: [serializeItem(item, getOwnersForItemIds([item.id]))] });
+  }
+
   const eventId = args.event_id as number | undefined;
   const keyword = args.keyword as string | undefined;
   const status = (args.status as string) || 'open';
 
   let items: TrackerItem[];
   if (eventId) {
-    items = status === 'open' ? getOpenItemsForEvent(eventId) : getItemsForEvent(eventId);
+    items = status === 'open' ? getOpenItemsForEvent(eventId) : getItemsForEvent(eventId).filter((i) => i.status === status);
   } else {
     items = getAllOpenItems();
     if (status !== 'open') {
@@ -447,28 +498,76 @@ function queryItems(args: Record<string, unknown>): string {
   const ownersByItem = getOwnersForItemIds(items.map((item) => item.id));
 
   return JSON.stringify({
-    items: items.map((i) => ({
-      id: i.id,
-      description: i.description,
-      owner: i.owner_name,
-      owner_id: i.owner_id,
-      owners: ownersByItem.get(i.id)?.map((owner) => ({
-        name: owner.owner_name,
-        id: owner.owner_id,
-      })) ?? [],
-      status: i.status,
-      event_id: i.event_id,
-      target_date: i.target_date,
-    })),
+    items: items.map((i) => serializeItem(i, ownersByItem)),
   });
+}
+
+function serializeItem(i: TrackerItem, ownersByItem: Map<number, { owner_name: string; owner_id: string | null }[]>) {
+  return {
+    id: i.id,
+    description: i.description,
+    owner: i.owner_name,
+    owner_id: i.owner_id,
+    owners: ownersByItem.get(i.id)?.map((owner) => ({
+      name: owner.owner_name,
+      id: owner.owner_id,
+    })) ?? [],
+    status: i.status,
+    event_id: i.event_id,
+    target_date: i.target_date,
+  };
 }
 
 function resolveItem(args: Record<string, unknown>): string {
   const id = args.item_id as number;
   if (!id) return JSON.stringify({ error: 'item_id is required' });
 
+  const item = getItemById(id);
+  if (!item) return JSON.stringify({ error: `No item #${id} exists.` });
+  if (item.status === 'done') return JSON.stringify({ success: true, message: `Item #${id} was already done: "${item.description}"` });
+
   markItemDone(id);
-  return JSON.stringify({ success: true, message: `Item #${id} marked as done.` });
+  return JSON.stringify({ success: true, message: `Item #${id} marked as done: "${item.description}"` });
+}
+
+function dismissItem(args: Record<string, unknown>): string {
+  const id = args.item_id as number;
+  if (!id) return JSON.stringify({ error: 'item_id is required' });
+
+  const item = getItemById(id);
+  if (!item) return JSON.stringify({ error: `No item #${id} exists.` });
+
+  markItemDismissed(id);
+  return JSON.stringify({ success: true, message: `Item #${id} dismissed: "${item.description}"` });
+}
+
+function updateEventTool(args: Record<string, unknown>): string {
+  const id = args.event_id as number;
+  if (!id) return JSON.stringify({ error: 'event_id is required' });
+
+  const event = getEventById(id);
+  if (!event) return JSON.stringify({ error: `No event #${id} exists.` });
+
+  const isoDate = /^\d{4}-\d{2}-\d{2}$/;
+  for (const field of ['date', 'end_date'] as const) {
+    const value = args[field];
+    if (value !== undefined && (typeof value !== 'string' || !isoDate.test(value))) {
+      return JSON.stringify({ error: `${field} must be YYYY-MM-DD` });
+    }
+  }
+
+  updateEvent(id, {
+    name: (args.name as string | undefined)?.trim() || undefined,
+    date: args.date as string | undefined,
+    end_date: args.end_date as string | undefined,
+  });
+  if (args.confirmed !== false) confirmEvent(id);
+
+  const updated = getEventById(id)!;
+  return JSON.stringify({
+    success: true,
+    event: { id: updated.id, name: updated.name, date: updated.date, end_date: updated.end_date, confirmed: !!updated.confirmed },
+  });
 }
 
 function updateItem(args: Record<string, unknown>): string {
