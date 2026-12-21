@@ -80,7 +80,7 @@ function addPastConcert(root: string): void {
 
 // Mirrors the July 2026 run: same-named free Thursday and paid Saturday dates in one
 // series, each carrying hidden zero-sale placeholder classes, snapshotted 3 weeks out.
-function julySeriesFixture(): string {
+function julySeriesFixture(thuSnapshot = SNAPSHOT): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'moomie-eventbrite-test-'));
   const thuRows = [
     ...Array.from({ length: 5 }, (_, i) => attendee(`t1${i}`, '11', 'General Admission (Free)', '2026-06-01T18:00:00Z')),
@@ -91,7 +91,7 @@ function julySeriesFixture(): string {
   writeEvent(root, '901', { utc: '2026-07-17T02:00:00Z', local: '2026-07-16T19:00:00' }, '2026-07-17T04:00:00Z', [
     { id: '11', name: 'General Admission (Free)', free: true, hidden: false, quantity_total: 970 },
     { id: '12', name: 'Premium Admission (Paid)', free: false, hidden: true, quantity_total: 2, cost: { display: '$10.00' } },
-  ], thuRows, 100, '2026-06-24T00:00:00Z');
+  ], thuRows, 100, '2026-06-24T00:00:00Z', { snapshot: thuSnapshot });
 
   writeEvent(root, '902', { utc: '2026-07-18T23:00:00Z', local: '2026-07-18T16:00:00' }, '2026-07-19T01:00:00Z', [
     { id: '21', name: 'General Admission (Free)', free: true, hidden: true, quantity_total: 1 },
@@ -106,12 +106,12 @@ function julySeriesFixture(): string {
   return root;
 }
 
-function runKernels(dataDir: string, body: string): Json {
+function runKernels(dataDir: string, body: string, now = SNAPSHOT): Json {
   const script = `${eventbriteKernelPrelude()}\nimport json\nfrom eventbrite_kernels import *\n${body}`;
   const result = spawnSync(PYTHON!, ['-'], {
     input: script,
     encoding: 'utf8',
-    env: { ...process.env, EVENTBRITE_DATA_DIR: dataDir },
+    env: { ...process.env, EVENTBRITE_DATA_DIR: dataDir, EVENTBRITE_NOW: now },
   });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout) as Json;
@@ -210,4 +210,21 @@ test('repeat_customers counts a series once and matches people by email', { skip
   assert.equal(out.people, 19 + 20 - 1);
   assert.equal(out.repeat_people, 1);
   assert.deepEqual(out.distribution, { 1: 37, 2: 1 });
+});
+
+test('a date whose snapshot stopped updating does not freeze the rest of the run', { skip: !PYTHON && 'python3 not available' }, (t) => {
+  // Thursday was last synced Jun 20; Saturday is fresh on Jun 25.
+  const root = julySeriesFixture('2026-06-20T00:00:00Z');
+  addPastConcert(root);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const live = runKernels(root, 'print(json.dumps(sales_projection("901", comparables=["700"], buckets=("free", "paid")), default=str))');
+
+  assert.equal(live.as_of, '2026-06-25T09:18:00+00:00', 'the run is as fresh as its newest snapshot');
+  const buckets = live.buckets as Record<string, Json>;
+  assert.equal(buckets['Sat Jul 18 paid'].current, 3, "Saturday's Jun 22 sales are not cut off at Thursday's snapshot");
+  assert.equal(buckets['Thu Jul 16 free'].current, 5, 'Thursday still stops at its own snapshot');
+
+  const later = runKernels(root, 'print(json.dumps({"projection": sales_projection("901", comparables=["700"]), "overview": series_overview("901")}, default=str))', '2026-08-01T00:00:00Z');
+  assert.equal((later.projection as Json).ended, true, 'the run ends by the clock even though no snapshot was taken after it');
+  assert.deepEqual(((later.overview as Json).dates as Json[]).map((d) => d.ended), [true, true]);
 });

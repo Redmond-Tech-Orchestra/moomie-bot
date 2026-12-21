@@ -160,18 +160,29 @@ def snapshot_time(event_id, data_dir=None):
     return utc(blob.get("retrieved_at")) or utc(meta(event_id, data_dir).get("synced_at"))
 
 
+def now_utc():
+    """Current time; EVENTBRITE_NOW (ISO timestamp) overrides it for deterministic tests."""
+    override = os.environ.get("EVENTBRITE_NOW")
+    return utc(override) if override else datetime.now(timezone.utc)
+
+
 def resolve_as_of(event_id, as_of=None, data_dir=None):
     """Point in time for an analysis, never later than the archive snapshot."""
     snap = snapshot_time(event_id, data_dir)
-    as_of_dt = utc(as_of) if as_of else (snap or datetime.now(timezone.utc))
+    as_of_dt = utc(as_of) if as_of else (snap or now_utc())
     if snap and as_of_dt > snap:
         as_of_dt = snap
     return as_of_dt
 
 
 def has_ended(event_id, as_of=None, data_dir=None):
+    """Whether the date is over at as_of (default: now).
+
+    Uses the clock, not the snapshot: a date's last snapshot can predate its end
+    (ended events are not re-synced automatically), and it is still over.
+    """
     end = event_end(event_id, data_dir)
-    return bool(end and end <= resolve_as_of(event_id, as_of, data_dir))
+    return bool(end and end <= (utc(as_of) if as_of else now_utc()))
 
 
 def ticket_classes(event_id, data_dir=None):
@@ -317,7 +328,7 @@ def registration_curve(event_id, bucket="free", marks=(60,45,30,28,21,14,10,7,5,
     """
     start = event_start(event_id, data_dir)
     as_of_dt = resolve_as_of(event_id, as_of, data_dir)
-    ended = has_ended(event_id, as_of_dt, data_dir)
+    ended = has_ended(event_id, as_of, data_dir)
     rows = rows_for_bucket(event_id, bucket, cutoff=as_of_dt, data_dir=data_dir)
     total = len(rows)
     created = [utc(row.get("created")) for row in rows]
@@ -461,7 +472,7 @@ def tminus_days(event_id, as_of=None, data_dir=None):
     start = event_start(event_id, data_dir)
     if not start:
         return None
-    as_of_dt = utc(as_of) if as_of else datetime.now(timezone.utc)
+    as_of_dt = utc(as_of) if as_of else now_utc()
     return (start - as_of_dt).total_seconds() / 86400
 
 
@@ -547,7 +558,7 @@ def series_overview(event_or_series_id, as_of=None, data_dir=None):
             "label": event_label(eid, data_dir),
             "start_local": start.isoformat(timespec="minutes") if start else None,
             "as_of": as_of_dt.isoformat() if as_of_dt else None,
-            "ended": has_ended(eid, as_of_dt, data_dir),
+            "ended": has_ended(eid, as_of, data_dir),
             "tminus_days": round(tminus_days(eid, as_of_dt, data_dir), 1) if event_start(eid, data_dir) else None,
             "sells": _sell_profile(set(b for b, v in buckets.items() if v["registrations"])),
             "registered": len(active),
@@ -625,7 +636,7 @@ def _pace_units(units, bucket="all", days=60, as_of=None, data_dir=None):
     for c in units:
         as_of_dt = _concert_as_of(c, as_of, data_dir)
         leads = _leads(c, as_of_dt, bucket, data_dir)
-        ended = _concert_ended(c, as_of_dt, data_dir)
+        ended = _concert_ended(c, as_of, data_dir)
         now_tminus = max(0.0, (c["start"] - as_of_dt).total_seconds() / 86400)
         curve = []
         for d in range(days, -1, -1):
@@ -805,11 +816,14 @@ def concert(spec, data_dir=None):
 
 
 def _concert_as_of(c, as_of=None, data_dir=None):
-    return min(resolve_as_of(e, as_of, data_dir) for e in c["event_ids"])
+    # Newest snapshot across the dates: an earlier date's snapshot stops updating once
+    # it ends, and must not freeze the later dates. Each date's rows still stop at its own snapshot.
+    return max(resolve_as_of(e, as_of, data_dir) for e in c["event_ids"])
 
 
-def _concert_ended(c, as_of_dt, data_dir=None):
-    return all(has_ended(e, as_of_dt, data_dir) for e in c["event_ids"])
+def _concert_ended(c, as_of=None, data_dir=None):
+    """All dates over at as_of (default: now). Pass the caller's as_of, not a snapshot-clamped time."""
+    return all(has_ended(e, as_of, data_dir) for e in c["event_ids"])
 
 
 def _concert_rows(c, as_of_dt, data_dir=None):
@@ -818,9 +832,11 @@ def _concert_rows(c, as_of_dt, data_dir=None):
     for e in c["event_ids"]:
         classes = ticket_classes(e, data_dir)
         start = event_start(e, data_dir)
+        snap = snapshot_time(e, data_dir)
+        limit = min(as_of_dt, snap) if snap else as_of_dt
         for row in active_attendees(e, data_dir):
             created = utc(row.get("created"))
-            if created and created > as_of_dt:
+            if created and created > limit:
                 continue
             tc = classes.get(str(row.get("ticket_class_id")))
             out.append((row, ticket_bucket(row, tc), tc, start))
@@ -839,7 +855,7 @@ def default_comparables(spec, n=3, min_registrations=500, data_dir=None):
         if c["key"] == target["key"] or c["start"] >= target["start"]:
             continue
         as_of_dt = _concert_as_of(c, None, data_dir)
-        if not _concert_ended(c, as_of_dt, data_dir):
+        if not _concert_ended(c, None, data_dir):
             continue
         if len(_concert_rows(c, as_of_dt, data_dir)) >= min_registrations:
             picks.append(c["event_ids"][0])
@@ -884,10 +900,10 @@ def sales_projection(spec, comparables=None, buckets=("free", "paid"), as_of=Non
     import statistics
     c = concert(spec, data_dir)
     as_of_dt = _concert_as_of(c, as_of, data_dir)
-    if _concert_ended(c, as_of_dt, data_dir):
+    if _concert_ended(c, as_of, data_dir):
         return {"label": c["label"], "ended": True, "buckets": {}}
     comps = [concert(x, data_dir) for x in (comparables or default_comparables(c["event_ids"][0], data_dir=data_dir))]
-    units = [u for u in _date_units([c], data_dir) if not _concert_ended(u, as_of_dt, data_dir)]
+    units = [u for u in _date_units([c], data_dir) if not _concert_ended(u, as_of, data_dir)]
     multi = len(c["event_ids"]) > 1
     tminus_of = {u["key"]: max(0.0, (u["start"] - as_of_dt).total_seconds() / 86400) for u in units}
     out = {"label": c["label"], "ended": False, "as_of": as_of_dt.isoformat(),
@@ -1239,7 +1255,7 @@ def chart_repeat_customers(concerts=None, filename=None, data_dir=None):
 def default_report_concert(data_dir=None):
     """Soonest concert that hasn't ended yet, else the most recent one."""
     groups = _all_concerts(data_dir)
-    live = [c for c in groups if not _concert_ended(c, _concert_as_of(c, None, data_dir), data_dir)]
+    live = [c for c in groups if not _concert_ended(c, None, data_dir)]
     if live:
         return sorted(live, key=lambda c: c["start"])[0]["event_ids"][0]
     return sorted(groups, key=lambda c: c["start"])[-1]["event_ids"][0]
@@ -1255,7 +1271,7 @@ def sales_report(spec=None, as_of=None, data_dir=None):
     eid = concert(spec, data_dir)["event_ids"][0] if spec else default_report_concert(data_dir)
     c = concert(eid, data_dir)
     as_of_dt = _concert_as_of(c, as_of, data_dir)
-    ended = _concert_ended(c, as_of_dt, data_dir)
+    ended = _concert_ended(c, as_of, data_dir)
     comps = default_comparables(eid, data_dir=data_dir)
     comp_labels = [concert(x, data_dir)["label"] for x in comps]
     files = []
