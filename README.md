@@ -19,7 +19,7 @@ backups, deploy flows, request diagrams), see the
 
 ## Automatic Features
 
-**Conversation Watcher** — Monitors all text channels. After 2 hours of silence, extracts action items, detects completions, and nudges stalled discussions via the configured LLM (`LLM_PROVIDER`: OpenAI by default, Gemini optional). Tracks items immediately and posts a short note with their IDs, in a thread on the source message that mentions the owner when it can. People correct it by replying in plain language. Includes insert-time dedup; the note names the existing item a duplicate matched.
+**Conversation Watcher** — Monitors all text channels. After 2 hours of silence, extracts action items, detects completions, and nudges stalled discussions via the configured LLM (provider and models fixed in `src/config.ts`: OpenAI by default, Gemini optional). Tracks items immediately and posts a short note with their IDs, in a thread on the source message that mentions the owner when it can. People correct it by replying in plain language. Includes insert-time dedup; the note names the existing item a duplicate matched.
 
 **Event Watcher** — Auto-detects new channels in the "Performances" category, parses event names/dates, and tracks each performance channel as its own board swimlane. Categories listed in `TRACKER_SWIMLANE_CATEGORY_IDS` are tracked as aggregate ongoing swimlanes; by default these are Logistics, Marketing, Technology, and Librarians. `TRACKER_IGNORED_CHANNEL_IDS` excludes channels such as moomie-thinking and bots from category-lane attribution. Archives events when channels move to "Archived."
 
