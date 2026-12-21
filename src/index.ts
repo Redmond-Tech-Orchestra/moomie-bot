@@ -3,7 +3,7 @@ import { startDiscord, client } from './adapters/discord.js';
 import { startServer } from './webhook-server.js';
 import { warmupRepo, forceResetQueue, recoverJobs } from './features/coding/job-runner.js';
 import { getDb } from './db.js';
-import { startLogPruning } from './logger.js';
+import { scrubStoredSecrets, startLogPruning } from './logger.js';
 import { reapStaleSandboxes } from './features/sandbox/python-runner.js';
 import { interruptActiveChatTurns } from './features/chat/active-turns.js';
 import { startStorageMaintenance } from './features/coding/storage-maintenance-service.js';
@@ -29,6 +29,12 @@ warmupRepo();
 // (deploy/crash). Runs after warmupRepo so the agent workspace is ready; the
 // queue itself waits on warmup before executing anything.
 recoverJobs();
+try {
+  const scrubbed = scrubStoredSecrets();
+  if (scrubbed > 0) console.log(`[Startup] Redacted secrets in ${scrubbed} stored log/audit values`);
+} catch (err) {
+  console.error('[Startup] Secret scrub of stored logs failed:', err);
+}
 startLogPruning();
 
 // Reap any python sandbox tmpdirs left over from a prior crash (older than 1h).

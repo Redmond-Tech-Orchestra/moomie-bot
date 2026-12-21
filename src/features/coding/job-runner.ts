@@ -18,6 +18,7 @@ import { notifyOnRevisionComplete } from './revision-notifier.js';
 import { resolveActivity } from '../../adapters/index.js';
 import type { ActivitySession, ActivityTarget } from '../../adapters/index.js';
 import { AGENT_WORKSPACE, GITHUB_OWNER, GITHUB_REPO } from '../../config.js';
+import { authenticatedGitArgs, authenticatedGitEnv, githubRemoteUrl } from './git-auth.js';
 import { createLogger } from '../../logger.js';
 import { holdActiveWorkspace } from './storage-maintenance.js';
 import { runWithJobDeadline } from './job-deadline.js';
@@ -256,6 +257,18 @@ async function git(args: string[], cwd: string | undefined, signal: AbortSignal,
   return stdout.trim();
 }
 
+/** Git op against GitHub; the token travels only via env (see git-auth.ts). */
+async function gitWithToken(args: string[], cwd: string | undefined, signal: AbortSignal, token: string): Promise<string> {
+  try {
+    return await git(authenticatedGitArgs(args), cwd, signal, { env: authenticatedGitEnv(token) });
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('git -c failed')) {
+      err.message = err.message.replace('git -c', `git ${args[0]}`);
+    }
+    throw err;
+  }
+}
+
 function rethrowIfStopping(err: unknown, signal: AbortSignal): void {
   if (err instanceof UnconfirmedProcessExit || err instanceof CodingProcessTimeout) throw err;
   signal.throwIfAborted();
@@ -283,29 +296,19 @@ async function cloneOrPull(repo: string | undefined, signal: AbortSignal): Promi
   const repoDir = getRepoDir(repoSlug);
   const token = await getInstallationToken(signal);
   signal.throwIfAborted();
+  const cloneUrl = githubRemoteUrl(GITHUB_OWNER, repoSlug);
 
   if (!fs.existsSync(repoDir)) {
     fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
-    const cloneUrl = `https://github.com/${GITHUB_OWNER}/${repoSlug}.git`;
-    await git(['clone', cloneUrl, repoDir], undefined, signal, {
-      env: {
-        ...process.env,
-        GIT_ASKPASS: 'echo',
-        GIT_USERNAME: 'x-access-token',
-        GIT_PASSWORD: token,
-        GIT_TERMINAL_PROMPT: '0',
-      },
-    });
-    // Configure credential for future operations on this repo
+    await gitWithToken(['clone', cloneUrl, repoDir], undefined, signal, token);
     await git(['config', 'credential.helper', ''], repoDir, signal);
-    await git(['remote', 'set-url', 'origin', cloneUrl], repoDir, signal);
     excludeMaintenanceMarker(repoDir);
   } else {
     excludeMaintenanceMarker(repoDir);
-    // Set fresh token for pull
-    await setGitToken(repoDir, token, signal, repoSlug);
+    // Older builds stored a tokenized remote URL; always reset to the clean one.
+    await git(['remote', 'set-url', 'origin', cloneUrl], repoDir, signal);
     await git(['checkout', 'main'], repoDir, signal);
-    await git(['fetch', 'origin', 'main'], repoDir, signal);
+    await gitWithToken(['fetch', 'origin', 'main'], repoDir, signal, token);
     await git(['reset', '--hard', 'origin/main'], repoDir, signal);
   }
 
@@ -368,13 +371,6 @@ async function ensureNodeModules(repoDir: string, signal: AbortSignal): Promise<
   }
 }
 
-/** Configure git credential for the repo so push/pull uses the given token. */
-async function setGitToken(repoDir: string, token: string, signal: AbortSignal, repo?: string): Promise<void> {
-  const repoSlug = repo || GITHUB_REPO;
-  const url = `https://x-access-token:${token}@github.com/${GITHUB_OWNER}/${repoSlug}.git`;
-  await git(['remote', 'set-url', 'origin', url], repoDir, signal);
-}
-
 async function cleanupLocalBranches(repoDir: string, signal: AbortSignal): Promise<void> {
   try {
     // Delete all local moomie/* branches except the current one
@@ -386,7 +382,7 @@ async function cleanupLocalBranches(repoDir: string, signal: AbortSignal): Promi
       }
     }
     // Prune remote tracking refs
-    await git(['remote', 'prune', 'origin'], repoDir, signal);
+    await gitWithToken(['remote', 'prune', 'origin'], repoDir, signal, await getInstallationToken(signal));
   } catch (err) {
     rethrowIfStopping(err, signal);
   }
@@ -680,8 +676,7 @@ async function executeTask(options: CodingTaskOptions, signal: AbortSignal, acti
     await git(['commit', '-F', '-'], repoDir, signal, { input: commitMsg });
     // Refresh token before push (installation tokens expire after ~1hr)
     const pushToken = await getInstallationToken(signal);
-    await setGitToken(repoDir, pushToken, signal, targetRepo);
-    await git(['push', 'origin', branchName, '--force'], repoDir, signal);
+    await gitWithToken(['push', 'origin', branchName, '--force'], repoDir, signal, pushToken);
   } catch (err) {
     rethrowIfStopping(err, signal);
     await git(['checkout', 'main'], repoDir, signal);
@@ -812,7 +807,7 @@ async function executeRevision(options: RevisionTaskOptions, signal: AbortSignal
   // 3. Check out the PR head branch (force-sync to remote)
   const branchName = pr.headRef;
   try {
-    await git(['fetch', 'origin', branchName], repoDir, signal);
+    await gitWithToken(['fetch', 'origin', branchName], repoDir, signal, await getInstallationToken(signal));
     await git(['checkout', '-B', branchName, `origin/${branchName}`], repoDir, signal);
   } catch (err) {
     rethrowIfStopping(err, signal);
@@ -879,8 +874,7 @@ async function executeRevision(options: RevisionTaskOptions, signal: AbortSignal
     const commitMsg = `Revision: ${feedback.split('\n')[0].slice(0, 80)}\n\nRequested by ${requestedBy}`;
     await git(['commit', '-F', '-'], repoDir, signal, { input: commitMsg });
     const pushToken = await getInstallationToken(signal);
-    await setGitToken(repoDir, pushToken, signal, repo);
-    await git(['push', 'origin', branchName], repoDir, signal);
+    await gitWithToken(['push', 'origin', branchName], repoDir, signal, pushToken);
     newSha = await git(['rev-parse', '--short', 'HEAD'], repoDir, signal);
   } catch (err) {
     rethrowIfStopping(err, signal);

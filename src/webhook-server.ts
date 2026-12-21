@@ -10,6 +10,7 @@ import { startTeams } from './adapters/teams.js';
 import { getUploadsDir } from './features/website/attachment-store.js';
 import { initNotifications, initActivity, notifyUser } from './adapters/index.js';
 import { mountMcp } from './features/admin/mcp-server.js';
+import { isDirectLoopbackRequest } from './features/admin/request-origin.js';
 import { getChatTurnStatus, setChatDraining } from './features/chat/active-turns.js';
 import { PORT, GITHUB_REPO } from './config.js';
 import { createLogger } from './logger.js';
@@ -155,9 +156,7 @@ export function startServer(discordClient: Client): express.Express {
 function isLocalDeployRequest(req: Request): boolean {
   const token = process.env.DEPLOY_TOKEN;
   if (token) return req.get('x-deploy-token') === token;
-  if (req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']) return false;
-  const host = (req.hostname || '').toLowerCase();
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  return isDirectLoopbackRequest(req);
 }
 
 async function handlePullRequest(pr: { number: number; body?: string; html_url: string }, repo?: string): Promise<void> {

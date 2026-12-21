@@ -1,5 +1,7 @@
+import { inspect } from 'node:util';
 import { getDb, registerMigration } from './db.js';
 import { logAudit } from './features/admin/audit-store.js';
+import { envSecrets, redactSecrets } from './redact.js';
 
 // ─── Schema ──────────────────────────────────────────────────────────────────
 
@@ -101,6 +103,60 @@ function persistLog(level: string, tag: string, message: string): void {
   }
 }
 
+// ─── Secret scrubbing of stored rows ────────────────────────────────────────
+
+// Cheap SQL prefilter so only rows that might hold a credential are scanned in
+// JS. Mirrors the families in redact.ts; env exact-values are matched via instr.
+const SUSPECT_GLOBS = [
+  '*gh[pousr]_*', '*github_pat_*', '*://*:*@*', '*sk-*', '*AIza*',
+  '*PRIVATE KEY*', '*eyJ*', '*[Bb]earer *', '*[Aa]uthorization*',
+];
+
+function suspectClause(column: string, envValues: string[]): { sql: string; params: string[] } {
+  const parts = SUSPECT_GLOBS.map(() => `${column} GLOB ?`);
+  const params = [...SUSPECT_GLOBS];
+  for (const value of envValues) {
+    parts.push(`instr(${column}, ?) > 0`);
+    params.push(value);
+  }
+  return { sql: parts.join(' OR '), params };
+}
+
+/**
+ * Redact credentials already persisted in `logs` and `audit_log` (e.g. a git
+ * error that echoed a tokenized remote URL). Idempotent; returns rows changed.
+ */
+export function scrubStoredSecrets(): number {
+  const db = getDb();
+  const envValues = envSecrets();
+  let changed = 0;
+
+  const targets: Array<{ table: string; columns: string[] }> = [
+    { table: 'logs', columns: ['message'] },
+    { table: 'audit_log', columns: ['input_summary', 'output_json', 'result'] },
+  ];
+
+  const tx = db.transaction(() => {
+    for (const { table, columns } of targets) {
+      for (const column of columns) {
+        const { sql, params } = suspectClause(column, envValues);
+        const rows = db.prepare(`SELECT id, ${column} AS value FROM ${table} WHERE ${column} IS NOT NULL AND (${sql})`)
+          .all(...params) as Array<{ id: number; value: string }>;
+        const update = db.prepare(`UPDATE ${table} SET ${column} = ? WHERE id = ?`);
+        for (const row of rows) {
+          const redacted = redactSecrets(row.value);
+          if (redacted !== row.value) {
+            update.run(redacted, row.id);
+            changed++;
+          }
+        }
+      }
+    }
+  });
+  tx();
+  return changed;
+}
+
 // ─── Pruning ─────────────────────────────────────────────────────────────────
 
 const LOG_RETENTION_DAYS = 365;
@@ -128,6 +184,13 @@ export function startLogPruning(): void {
 
 // ─── Factory ─────────────────────────────────────────────────────────────────
 
+function formatArg(arg: unknown): string {
+  if (arg instanceof Error) return arg.stack ?? arg.message;
+  if (typeof arg === 'string') return arg;
+  if (arg !== null && typeof arg === 'object') return inspect(arg, { depth: 4, breakLength: Infinity });
+  return String(arg);
+}
+
 /**
  * Create a tagged logger. Every log line is prefixed with `[tag]`, persisted
  * to the `logs` SQLite table, and the `audit()` method writes to the
@@ -145,11 +208,10 @@ export function createLogger(tag: string): Logger {
   const prefix = `[${tag}]`;
 
   const write = (level: string, method: (...args: unknown[]) => void, message: string, args: unknown[]) => {
-    method(`${prefix} ${message}`, ...args);
-    // Flatten extra args into the persisted message so errors/objects are captured
-    const full = args.length > 0
-      ? `${message} ${args.map((a) => (a instanceof Error ? a.stack ?? a.message : String(a))).join(' ')}`
-      : message;
+    // Flatten extra args so errors/objects are captured, then scrub secrets
+    // before anything reaches the console or the `logs` table.
+    const full = redactSecrets(args.length > 0 ? `${message} ${args.map(formatArg).join(' ')}` : message);
+    method(`${prefix} ${full}`);
     persistLog(level, tag, full);
   };
 
