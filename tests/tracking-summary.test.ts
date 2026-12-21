@@ -2,9 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   formatSavedLine,
+  isTrackingMessage,
   planTrackingPosts,
   type SavedItemResult,
 } from '../src/features/tracker/tracking-summary.js';
+
+test('recognizes tracking summaries and new-channel questions but not other replies', () => {
+  assert.equal(isTrackingMessage(formatSavedLine(saved({}))), true);
+  assert.equal(isTrackingMessage('Tracking #12 Book the hall.\nClosed #9: Send invoices.'), true);
+  assert.equal(isTrackingMessage('New channel #nov1-origins: is this **Origins** on Nov 1, 2026? Reply to this message with yes, or with the right name and date. (event #8)'), true);
+  assert.equal(isTrackingMessage('Moo! Tracking ticket sales is going well.'), false);
+  assert.equal(isTrackingMessage('Done, item 209 is resolved. Moo!'), false);
+});
 
 function saved(overrides: Partial<SavedItemResult>): SavedItemResult {
   return {

@@ -73,6 +73,13 @@ export function formatSavedLine(result: SavedItemResult): string {
   return result.question ? `${line} ${result.question.trim()}` : line;
 }
 
+const TRACKING_LINE = /^(Tracking #\d+ |Already tracking this as #\d+:|Updated #\d+:|Closed #\d+:|New channel #.*\(event #\d+\)$)/m;
+
+/** True for Moomie's tracking summaries and new-channel questions, which users correct by replying. */
+export function isTrackingMessage(content: string): boolean {
+  return TRACKING_LINE.test(content);
+}
+
 export function formatClosedLine(result: ClosedItemResult): string {
   return `Closed #${result.itemId}: ${withPeriod(truncate(result.description, DESCRIPTION_MAX))}`;
 }

@@ -289,15 +289,15 @@ function displayNameFromChannel(channelName: string): string {
 async function askForConfirmation(channel: TextChannel, parsed: ReturnType<typeof parseChannelName> & {}, eventId: number): Promise<void> {
   let question: string;
   if (parsed.ambiguous) {
-    question = `New channel #${parsed.raw}: what's the event name and date? Reply here and I'll set it up. (event #${eventId})`;
+    question = `New channel #${parsed.raw}: what's the event name and date? Reply to this message and I'll set it up. (event #${eventId})`;
   } else if (parsed.days.length === 0) {
-    question = `New channel #${parsed.raw}: is this **${parsed.name}**, date not set yet? Reply with the date when you know it. (event #${eventId})`;
+    question = `New channel #${parsed.raw}: is this **${parsed.name}**, date not set yet? Reply to this message with the date when you know it. (event #${eventId})`;
   } else {
     const { date, end_date } = computeEventDates(parsed);
     const dateStr = end_date
       ? `${formatDisplayDate(date)} to ${formatDisplayDate(end_date)}`
       : formatDisplayDate(date);
-    question = `New channel #${parsed.raw}: is this **${parsed.name}** on ${dateStr}? Reply yes, or with the right name and date. (event #${eventId})`;
+    question = `New channel #${parsed.raw}: is this **${parsed.name}** on ${dateStr}? Reply to this message with yes, or with the right name and date. (event #${eventId})`;
   }
 
   try {

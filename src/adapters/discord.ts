@@ -14,6 +14,7 @@ import { syncEvents, registerChannelWatcher } from '../features/tracker/event-wa
 import { autocompleteEvent } from '../features/tracker/autocomplete.js';
 import { registerConversationWatcher } from '../features/tracker/conversation-watcher.js';
 import { isTrackerThread } from '../features/tracker/store.js';
+import { isTrackingMessage } from '../features/tracker/tracking-summary.js';
 import { isBoardSelect, handleBoardSelect } from '../features/tracker/board-interactions.js';
 import { handleChatMessage } from '../features/chat/handle-message.js';
 import type { ChatProgress } from '../features/chat/handle-message.js';
@@ -252,8 +253,10 @@ export async function startDiscord(): Promise<void> {
     // Respond to: DMs, @mentions, or direct replies to Moomie.
     // For replies, only trigger if the user isn't @mentioning other people
     // (they're probably talking to someone else and just quoting Moomie).
+    // Replies to tracking summaries are corrections, which often @mention the
+    // right owner, so they always count.
     const isDirectReplyToBot = referencedBotContent !== null
-      && message.mentions.users.filter((u) => !u.bot).size === 0;
+      && (message.mentions.users.filter((u) => !u.bot).size === 0 || isTrackingMessage(referencedBotContent));
 
     // A plain message in one of Moomie's own task threads (the per-job thread
     // opened off a /website or /feedback reply) counts as talking to her — no
