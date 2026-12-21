@@ -20,11 +20,19 @@ def event_dir(event_id, data_dir=None):
     return archive_root(data_dir) / "events" / str(event_id)
 
 
+_JSON_CACHE = {}
+
+
 def load_json(path, default=None):
+    """Read JSON once per process (keyed by path and mtime); callers must not mutate results."""
+    path = Path(path)
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        key = (str(path), path.stat().st_mtime_ns)
     except FileNotFoundError:
         return default
+    if key not in _JSON_CACHE:
+        _JSON_CACHE[key] = json.loads(path.read_text(encoding="utf-8"))
+    return _JSON_CACHE[key]
 
 
 def event_ids(data_dir=None):
@@ -220,6 +228,21 @@ def not_attending(event_id, data_dir=None):
     return [row for row in attendees(event_id, data_dir) if row.get("id") not in active_ids]
 
 
+def first_scan(row):
+    scans = [utc(b.get("changed")) for b in row.get("barcodes") or [] if b.get("status") == "used" and b.get("changed")]
+    return min(scans) if scans else None
+
+
+def checked_in_by(row, as_of=None):
+    """Whether the ticket had been scanned by as_of (checked_in is today's status, not history)."""
+    if not row.get("checked_in"):
+        return False
+    if as_of is None:
+        return True
+    scan = first_scan(row)
+    return bool(scan and scan <= utc(as_of))
+
+
 def _bucket_matches(bucket, row_bucket):
     if bucket in (None, "all"):
         return True
@@ -271,7 +294,7 @@ def ticket_bucket_summary(event_id, cutoff=None, data_dir=None):
         face[bucket] += money(costs.get("base_price"))
         if is_comp(row, tc):
             comps[bucket] += 1
-        if row.get("checked_in"):
+        if checked_in_by(row, cutoff):
             checked_in[bucket] += 1
     return {
         bucket: {
@@ -528,7 +551,7 @@ def series_overview(event_or_series_id, as_of=None, data_dir=None):
             "tminus_days": round(tminus_days(eid, as_of_dt, data_dir), 1) if event_start(eid, data_dir) else None,
             "sells": _sell_profile(set(b for b, v in buckets.items() if v["registrations"])),
             "registered": len(active),
-            "checked_in": sum(1 for r in active if r.get("checked_in")),
+            "checked_in": sum(1 for r in active if checked_in_by(r, as_of_dt)),
             "not_attending": sum(1 for r in not_attending(eid, data_dir) if not (utc(r.get("created")) and utc(r.get("created")) > as_of_dt)),
             "tiers": sorted(tiers, key=lambda t: -t["sold"]),
             "ignored_placeholder_classes": placeholders,
@@ -553,7 +576,7 @@ def _resolve_concerts(concerts, data_dir=None):
     for spec in concerts:
         spec = str(spec)
         if (event_dir(spec, data_dir) / "_meta.json").exists():
-            ids = [spec]
+            ids = series_children(spec, data_dir)
         else:
             ids = [m["event_id"] for m in events_matching(spec, data_dir)]
             if not ids:
@@ -634,6 +657,27 @@ BUCKET_TITLES = {
     "donation": "Donation tickets",
 }
 
+BUCKET_ORDER = ("free", "ada_free", "paid", "ada_paid", "reserved", "donation")
+BUCKET_COLORS = {
+    "free": "#4c9f70", "ada_free": "#a3d4b5",
+    "paid": "#3b6fb6", "ada_paid": "#9dbbe3",
+    "reserved": "#8c8c8c", "donation": "#9467bd",
+}
+
+
+def concert_color(event_id, data_dir=None):
+    """Stable color for a concert: by recency rank among all archived concerts."""
+    import matplotlib.pyplot as plt
+    keys = []
+    for eid in sorted(event_ids(data_dir), key=lambda e: event_start(e, data_dir) or datetime.min.replace(tzinfo=timezone.utc), reverse=True):
+        key = event(eid, data_dir).get("series_id") or eid
+        if key not in keys:
+            keys.append(key)
+    key = event(event_id, data_dir).get("series_id") or str(event_id)
+    i = keys.index(key) if key in keys else 0
+    colors = plt.get_cmap("tab20").colors
+    return colors[((i % 10) * 2 + (i // 10) % 2) % len(colors)]
+
 
 def chart_sales_pace(concerts, buckets=("all",), days=60, as_of=None, filename=None, data_dir=None):
     """Standard ticket-pace comparison chart. Use this instead of hand-written matplotlib.
@@ -652,19 +696,7 @@ def chart_sales_pace(concerts, buckets=("all",), days=60, as_of=None, filename=N
         buckets = (buckets,)
     panels = {b: sales_pace(concerts, b, days, as_of, data_dir) for b in buckets}
     first = panels[buckets[0]]
-    # Color by recency rank among all archived concerts, so a concert keeps its color across
-    # charts and recent concerts get the strongest colors.
-    all_keys = []
-    for eid in sorted(event_ids(data_dir), key=lambda e: event_start(e, data_dir) or datetime.min.replace(tzinfo=timezone.utc), reverse=True):
-        key = event(eid, data_dir).get("series_id") or eid
-        if key not in all_keys:
-            all_keys.append(key)
-    colors = plt.get_cmap("tab20").colors
-    color_of = {}
-    for c in first["concerts"]:
-        key = event(c["event_ids"][0], data_dir).get("series_id") or c["event_ids"][0]
-        i = all_keys.index(key)
-        color_of[c["label"]] = colors[((i % 10) * 2 + (i // 10) % 2) % len(colors)]
+    color_of = {c["label"]: concert_color(c["event_ids"][0], data_dir) for c in first["concerts"]}
 
     fig, axes = plt.subplots(len(buckets), 1, figsize=(10, 4.2 * len(buckets)), sharex=True, squeeze=False)
     for ax, b in zip(axes[:, 0], buckets):
@@ -695,17 +727,526 @@ def chart_sales_pace(concerts, buckets=("all",), days=60, as_of=None, filename=N
         ax.set_ylim(bottom=0)
     axes[-1, 0].set_xlabel("Days before concert")
     as_of_text = to_local(max(resolve_as_of(e, as_of, data_dir) for c in first["concerts"] for e in c["event_ids"])).strftime("%b %d, %Y %I:%M %p %Z")
-    height = fig.get_figheight()
-    fig.suptitle("Ticket sales pace by days before concert", fontsize=13, x=0.01, y=1 - 0.08 / height, ha="left", va="top")
-    fig.text(0.01, 1 - 0.38 / height, f"Active registrations (refunds/cancellations excluded). Data as of {as_of_text}. Multi-date runs are combined from their first date.",
-             fontsize=8, color="0.35", ha="left", va="top")
-    fig.subplots_adjust(left=0.08, right=0.985, bottom=0.6 / height, top=1 - 0.95 / height, hspace=0.25)
     if not filename:
-        slug = "-vs-".join(c["label"].split(" (")[0].lower().replace(" ", "-").replace("'", "")[:24] for c in first["concerts"])
-        filename = f"sales-pace-{slug}.png"
+        filename = f"sales-pace-{_join_slugs(c['label'] for c in first['concerts'])}.png"
+    _finish_figure(fig, "Ticket sales pace by days before concert",
+                   f"Active registrations (refunds/cancellations excluded). Data as of {as_of_text}. Multi-date runs are combined from their first date.",
+                   filename)
+    return {"file": filename, "panels": panels}
+
+
+def _slug(label):
+    import re
+    base = label.split(" (")[0].lower().replace("'", "")
+    return re.sub(r"[^a-z0-9]+", "-", base).strip("-")[:24].rstrip("-")
+
+
+def _join_slugs(labels, limit=72):
+    return "-vs-".join(_slug(x) for x in labels)[:limit].rstrip("-")
+
+
+def _finish_figure(fig, title, subtitle, filename, left=0.08, wspace=None):
+    import textwrap
+    import matplotlib.pyplot as plt
+    height = fig.get_figheight()
+    lines = textwrap.wrap(subtitle, width=int(fig.get_figwidth() * 16)) or [""]
+    fig.suptitle(title, fontsize=13, x=0.01, y=1 - 0.08 / height, ha="left", va="top")
+    fig.text(0.01, 1 - 0.38 / height, "\n".join(lines), fontsize=8, color="0.35", ha="left", va="top")
+    top = 1 - (0.95 + 0.14 * (len(lines) - 1)) / height
+    fig.subplots_adjust(left=left, right=0.985, bottom=0.6 / height, top=top, hspace=0.25, wspace=wspace)
     fig.savefig(filename, dpi=150, metadata={"Software": None})
     plt.close(fig)
-    return {"file": filename, "panels": panels}
+    return filename
+
+
+# ─── Shared concert helpers ──────────────────────────────────────────────────
+
+def concert(spec, data_dir=None):
+    """Resolve one concert (all dates of a series). Raises if spec matches several concerts."""
+    found = _resolve_concerts([spec], data_dir)
+    if len(found) != 1:
+        raise ValueError(f"{spec!r} matches {len(found)} concerts: " + "; ".join(c["label"] for c in found))
+    return found[0]
+
+
+def _concert_as_of(c, as_of=None, data_dir=None):
+    return min(resolve_as_of(e, as_of, data_dir) for e in c["event_ids"])
+
+
+def _concert_ended(c, as_of_dt, data_dir=None):
+    return all(has_ended(e, as_of_dt, data_dir) for e in c["event_ids"])
+
+
+def _concert_rows(c, as_of_dt, data_dir=None):
+    """(row, bucket, ticket_class, event_start) for active rows created up to as_of_dt."""
+    out = []
+    for e in c["event_ids"]:
+        classes = ticket_classes(e, data_dir)
+        start = event_start(e, data_dir)
+        for row in active_attendees(e, data_dir):
+            created = utc(row.get("created"))
+            if created and created > as_of_dt:
+                continue
+            tc = classes.get(str(row.get("ticket_class_id")))
+            out.append((row, ticket_bucket(row, tc), tc, start))
+    return out
+
+
+def _all_concerts(data_dir=None):
+    return _resolve_concerts(event_ids(data_dir), data_dir) if event_ids(data_dir) else []
+
+
+def default_comparables(spec, n=3, min_registrations=500, data_dir=None):
+    """The n most recent ended concerts before this one with at least min_registrations."""
+    target = concert(spec, data_dir)
+    picks = []
+    for c in sorted(_all_concerts(data_dir), key=lambda c: c["start"], reverse=True):
+        if c["key"] == target["key"] or c["start"] >= target["start"]:
+            continue
+        as_of_dt = _concert_as_of(c, None, data_dir)
+        if not _concert_ended(c, as_of_dt, data_dir):
+            continue
+        if len(_concert_rows(c, as_of_dt, data_dir)) >= min_registrations:
+            picks.append(c["event_ids"][0])
+        if len(picks) == n:
+            break
+    return picks
+
+
+def bucket_capacity(spec, bucket, data_dir=None):
+    """Seats offered in a bucket across all dates, ignoring hidden zero-sale placeholders."""
+    c = concert(spec, data_dir)
+    total = 0
+    for e in c["event_ids"]:
+        sold = Counter(str(r.get("ticket_class_id")) for r in active_attendees(e, data_dir))
+        for tc_id, tc in ticket_classes(e, data_dir).items():
+            if tc.get("hidden") and not sold.get(tc_id):
+                continue
+            if _bucket_matches(bucket, ticket_bucket({"ticket_class_name": tc.get("name")}, tc)):
+                total += int(tc.get("quantity_total") or 0)
+    return total or None
+
+
+def _cumulative(created, start, days_before):
+    cutoff = start - timedelta(days=days_before)
+    return sum(1 for dt in created if dt <= cutoff)
+
+
+# ─── Projection ──────────────────────────────────────────────────────────────
+
+def sales_projection(spec, comparables=None, buckets=("free", "paid"), as_of=None, data_dir=None):
+    """Project final sales with the ramp-percentage method, per bucket.
+
+    For each comparable (default: 3 most recent ended concerts with 500+ tickets),
+    take its count at today's t-minus as a share of its count on each later day
+    (ending at its final). Scale today's count by those ratios. The band is the
+    min..max across comparables, the middle is the median, and everything is
+    capped at the bucket's capacity (non-placeholder classes).
+    """
+    import statistics
+    c = concert(spec, data_dir)
+    as_of_dt = _concert_as_of(c, as_of, data_dir)
+    if _concert_ended(c, as_of_dt, data_dir):
+        return {"label": c["label"], "ended": True, "buckets": {}}
+    comps = [concert(x, data_dir) for x in (comparables or default_comparables(c["event_ids"][0], data_dir=data_dir))]
+    tminus = max(0.0, (c["start"] - as_of_dt).total_seconds() / 86400)
+    rows = _concert_rows(c, as_of_dt, data_dir)
+    out = {"label": c["label"], "ended": False, "as_of": as_of_dt.isoformat(), "tminus": round(tminus, 1),
+           "comparables": [x["label"] for x in comps], "buckets": {}}
+    future_days = [d for d in range(int(tminus), -1, -1) if d < tminus] or [0]
+    for b in buckets:
+        current = sum(1 for _, rb, _, _ in rows if _bucket_matches(b, rb))
+        capacity = bucket_capacity(c["event_ids"][0], b, data_dir)
+        per_comp, curves = [], []
+        for x in comps:
+            x_as_of = _concert_as_of(x, None, data_dir)
+            created = sorted(utc(r.get("created")) for r, rb, _, _ in _concert_rows(x, x_as_of, data_dir)
+                             if _bucket_matches(b, rb) and utc(r.get("created")))
+            at_t = _cumulative(created, x["start"], tminus)
+            final = len(created)
+            if not at_t or not final:
+                per_comp.append({"label": x["label"], "pct_at_tminus": None, "projected_final": None, "skipped": "no sales at this t-minus"})
+                continue
+            # Day 0 uses the final count so door sales after the start are included.
+            curves.append([current * (final if d == 0 else _cumulative(created, x["start"], d)) / at_t for d in future_days])
+            per_comp.append({"label": x["label"], "pct_at_tminus": round(at_t / final * 100, 1), "projected_final": round(current * final / at_t)})
+        entry = {"current": current, "capacity": capacity, "by_comparable": per_comp}
+        if curves:
+            cap = (lambda v: min(v, capacity)) if capacity else (lambda v: v)
+            points = []
+            for i, d in enumerate(future_days):
+                vals = [cv[i] for cv in curves]
+                points.append((d, round(cap(min(vals))), round(cap(statistics.median(vals))), round(cap(max(vals)))))
+            entry.update({
+                "low": points[-1][1], "mid": points[-1][2], "high": points[-1][3],
+                "uncapped_mid": round(statistics.median(cv[-1] for cv in curves)),
+                "curve": [(round(tminus, 2), current, current, current)] + points,
+                "sells_out_by": next((p[0] for p in points if capacity and p[2] >= capacity), None),
+            })
+        out["buckets"][b] = entry
+    return out
+
+
+def chart_sales_projection(spec, comparables=None, buckets=("free", "paid"), days=60, as_of=None, filename=None, data_dir=None):
+    """Standard projection chart: actual so far, median projection, min..max band, capacity line."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    if isinstance(buckets, str):
+        buckets = (buckets,)
+    proj = sales_projection(spec, comparables, buckets, as_of, data_dir)
+    c = concert(spec, data_dir)
+    color = concert_color(c["event_ids"][0], data_dir)
+    fig, axes = plt.subplots(len(buckets), 1, figsize=(10, 4.2 * len(buckets)), sharex=True, squeeze=False)
+    for ax, b in zip(axes[:, 0], buckets):
+        actual = sales_pace([c["event_ids"][0]], b, days, as_of, data_dir)["concerts"][0]["curve"]
+        ax.plot([p[0] for p in actual], [p[1] for p in actual], color=color, linewidth=2.4, label=f"Actual: {proj['buckets'].get(b, {}).get('current', 0):,} today")
+        e = proj["buckets"].get(b) or {}
+        if e.get("curve"):
+            xs = [p[0] for p in e["curve"]]
+            ax.fill_between(xs, [p[1] for p in e["curve"]], [p[3] for p in e["curve"]], color=color, alpha=0.18, linewidth=0,
+                            label=f"Range across comparables: {e['low']:,} to {e['high']:,}")
+            ax.plot(xs, [p[2] for p in e["curve"]], color=color, linestyle="--", linewidth=1.8, label=f"Projected final (median): {e['mid']:,}")
+        if e.get("capacity"):
+            ax.axhline(e["capacity"], color="0.3", linestyle=":", linewidth=1.2, label=f"Capacity: {e['capacity']:,}")
+        if proj.get("tminus") is not None:
+            ax.axvline(proj["tminus"], color="0.4", linestyle="--", linewidth=1)
+        ax.set_title(BUCKET_TITLES.get(b, b), fontsize=11, loc="left")
+        ax.set_ylabel("Cumulative registrations")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8, loc="upper left")
+        ax.set_xlim(days, 0)
+        ax.set_ylim(bottom=0)
+    axes[-1, 0].set_xlabel("Days before concert")
+    when = to_local(_concert_as_of(c, as_of, data_dir)).strftime("%b %d, %Y %I:%M %p %Z")
+    sub = (f"Ramp-percentage method vs {', '.join(proj.get('comparables') or []) or 'no comparables'}. "
+           f"Band = min..max across comparables, capped at capacity. Data as of {when}.")
+    filename = filename or f"sales-projection-{_slug(c['label'])}.png"
+    _finish_figure(fig, f"Projected ticket sales: {c['label']}", sub, filename)
+    return {"file": filename, "projection": proj}
+
+
+# ─── Daily sales ─────────────────────────────────────────────────────────────
+
+def daily_sales(spec, days=30, as_of=None, data_dir=None):
+    """Registrations per local day by bucket, for the days leading up to as_of (or the concert)."""
+    c = concert(spec, data_dir)
+    as_of_dt = _concert_as_of(c, as_of, data_dir)
+    end_day = to_local(min(as_of_dt, max(event_start(e, data_dir) for e in c["event_ids"])), c["event_ids"][0], data_dir).date()
+    first_day = end_day - timedelta(days=days - 1)
+    table = {first_day + timedelta(days=i): Counter() for i in range(days)}
+    for row, bucket, _, _ in _concert_rows(c, as_of_dt, data_dir):
+        created = to_local(row.get("created"), c["event_ids"][0], data_dir)
+        if created and created.date() in table:
+            table[created.date()][bucket] += 1
+    present = [b for b in BUCKET_ORDER if any(t.get(b) for t in table.values())]
+    return {
+        "label": c["label"],
+        "buckets": present,
+        "days": [{"date": d.isoformat(), "total": sum(t.values()), **{b: t.get(b, 0) for b in present}} for d, t in sorted(table.items())],
+    }
+
+
+def chart_daily_sales(spec, days=30, as_of=None, filename=None, data_dir=None):
+    """Standard daily sales chart: stacked bars per local day, fixed bucket colors."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    data = daily_sales(spec, days, as_of, data_dir)
+    c = concert(spec, data_dir)
+    fig, ax = plt.subplots(1, 1, figsize=(10, 4.2))
+    xs = list(range(len(data["days"])))
+    bottom = [0] * len(xs)
+    for b in data["buckets"]:
+        vals = [d[b] for d in data["days"]]
+        ax.bar(xs, vals, bottom=bottom, color=BUCKET_COLORS.get(b), label=f"{b} ({sum(vals):,})", width=0.8)
+        bottom = [x + y for x, y in zip(bottom, vals)]
+    step = max(1, len(xs) // 10)
+    ax.set_xticks(xs[::step])
+    ax.set_xticklabels([datetime.fromisoformat(d["date"]).strftime("%a %b %d") for d in data["days"]][::step], fontsize=8)
+    ax.set_ylabel("Registrations per day")
+    ax.grid(True, axis="y", alpha=0.3)
+    ax.legend(fontsize=8, loc="upper left")
+    when = to_local(_concert_as_of(c, as_of, data_dir)).strftime("%b %d, %Y %I:%M %p %Z")
+    filename = filename or f"daily-sales-{_slug(c['label'])}.png"
+    _finish_figure(fig, f"Daily ticket sales: {c['label']}",
+                   f"Active registrations by Pacific-time day, last {days} days. Data as of {when}.", filename)
+    return {"file": filename, "daily": data}
+
+
+# ─── Sources / affiliates ────────────────────────────────────────────────────
+
+def source_breakdown(spec, top=10, window_days=7, as_of=None, data_dir=None):
+    """Registrations by affiliate code (ticket 'aff' tag), by bucket, plus recent vs prior window."""
+    c = concert(spec, data_dir)
+    as_of_dt = _concert_as_of(c, as_of, data_dir)
+    recent_start = as_of_dt - timedelta(days=window_days)
+    prior_start = recent_start - timedelta(days=window_days)
+    stats = defaultdict(lambda: {"total": 0, "recent": 0, "prior": 0, "by_bucket": Counter()})
+    for row, bucket, _, _ in _concert_rows(c, as_of_dt, data_dir):
+        code = (row.get("affiliate") or "(none)").strip() or "(none)"
+        s = stats[code]
+        s["total"] += 1
+        s["by_bucket"][bucket] += 1
+        created = utc(row.get("created"))
+        if created and created > recent_start:
+            s["recent"] += 1
+        elif created and created > prior_start:
+            s["prior"] += 1
+    ranked = sorted(stats.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
+    head, tail = ranked[:top], ranked[top:]
+    rows = [{"source": k, "total": v["total"], "recent": v["recent"], "prior": v["prior"], "by_bucket": dict(v["by_bucket"])} for k, v in head]
+    if tail:
+        other = {"source": f"other ({len(tail)} codes)", "total": 0, "recent": 0, "prior": 0, "by_bucket": Counter()}
+        for _, v in tail:
+            for k in ("total", "recent", "prior"):
+                other[k] += v[k]
+            other["by_bucket"].update(v["by_bucket"])
+        other["by_bucket"] = dict(other["by_bucket"])
+        rows.append(other)
+    categories = Counter()
+    for e in c["event_ids"]:
+        for cat in ((traffic_conversion(e, data_dir).get("event_report") or {}).get("totals") or {}).get("by_affiliate_category") or []:
+            categories[cat.get("affiliate_category") or "(unknown)"] += int(cat.get("attendee_quantity") or 0)
+    return {"label": c["label"], "window_days": window_days, "sources": rows, "categories": dict(categories.most_common())}
+
+
+def chart_sources(spec, top=10, window_days=7, as_of=None, filename=None, data_dir=None):
+    """Standard source chart: totals by affiliate code (stacked by bucket) and recent vs prior window."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    data = source_breakdown(spec, top, window_days, as_of, data_dir)
+    c = concert(spec, data_dir)
+    rows = list(reversed(data["sources"]))
+    labels = [r["source"] for r in rows]
+    ys = list(range(len(rows)))
+    fig, (left, right) = plt.subplots(1, 2, figsize=(12, 0.42 * len(rows) + 2.4), sharey=True)
+    lefts = [0] * len(rows)
+    for b in BUCKET_ORDER:
+        vals = [r["by_bucket"].get(b, 0) for r in rows]
+        if any(vals):
+            left.barh(ys, vals, left=lefts, color=BUCKET_COLORS[b], label=b, height=0.7)
+            lefts = [x + y for x, y in zip(lefts, vals)]
+    for y, r in zip(ys, rows):
+        left.text(r["total"], y, f" {r['total']:,}", va="center", fontsize=8)
+    left.set_yticks(ys)
+    left.set_yticklabels(labels, fontsize=8)
+    left.set_title("All registrations by source", fontsize=11, loc="left")
+    left.legend(fontsize=8, loc="lower right")
+    left.grid(True, axis="x", alpha=0.3)
+    right.barh([y + 0.2 for y in ys], [r["recent"] for r in rows], height=0.4, color="#3b6fb6", label=f"Last {window_days} days")
+    right.barh([y - 0.2 for y in ys], [r["prior"] for r in rows], height=0.4, color="#b0b0b0", label=f"Previous {window_days} days")
+    right.set_title(f"Last {window_days} days vs previous {window_days}", fontsize=11, loc="left")
+    right.legend(fontsize=8, loc="lower right")
+    right.grid(True, axis="x", alpha=0.3)
+    when = to_local(_concert_as_of(c, as_of, data_dir)).strftime("%b %d, %Y %I:%M %p %Z")
+    filename = filename or f"sources-{_slug(c['label'])}.png"
+    _finish_figure(fig, f"Ticket sources: {c['label']}",
+                   f"Active registrations by Eventbrite affiliate code ('aff' link tag; '(none)' = untagged). Top {top}. Data as of {when}.",
+                   filename, left=0.2, wspace=0.08)
+    return {"file": filename, "sources": data}
+
+
+# ─── Check-in timing ─────────────────────────────────────────────────────────
+
+CHECKIN_EARLY_MIN = -15
+CHECKIN_LATE_MIN = 5
+
+
+def checkin_timing(concerts, data_dir=None):
+    """Door-scan timing relative to each date's start, per concert.
+
+    Buckets: early = more than 15 min before start, on time = 15 min before to 5 min
+    after, late = more than 5 min after. p25..p100 = minutes when that share had checked in.
+    """
+    out = []
+    for c in _resolve_concerts(concerts, data_dir):
+        minutes = []
+        for e in c["event_ids"]:
+            start = event_start(e, data_dir)
+            for row in active_attendees(e, data_dir):
+                scan = first_scan(row) if row.get("checked_in") else None
+                if scan and start:
+                    minutes.append((scan - start).total_seconds() / 60)
+        minutes.sort()
+        n = len(minutes)
+        pct = lambda q: round(minutes[min(n - 1, max(0, int(round(q * n)) - 1))], 1) if n else None
+        out.append({
+            "label": c["label"],
+            "checked_in": n,
+            "early": sum(1 for m in minutes if m < CHECKIN_EARLY_MIN),
+            "on_time": sum(1 for m in minutes if CHECKIN_EARLY_MIN <= m <= CHECKIN_LATE_MIN),
+            "late": sum(1 for m in minutes if m > CHECKIN_LATE_MIN),
+            "p25": pct(0.25), "p50": pct(0.5), "p75": pct(0.75), "p100": pct(1.0),
+            "_minutes": minutes,
+            "_key": c["event_ids"][0],
+        })
+    return out
+
+
+def chart_checkin_timing(concerts, window=(-120, 90), filename=None, data_dir=None):
+    """Standard check-in chart: cumulative % checked in vs minutes from start, one line per concert."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    data = checkin_timing(concerts, data_dir)
+    fig, ax = plt.subplots(1, 1, figsize=(10, 4.6))
+    for c in data:
+        m = c.pop("_minutes")
+        key = c.pop("_key")
+        if not m:
+            continue
+        xs = [x for x in m if window[0] <= x <= window[1]]
+        before = sum(1 for x in m if x < window[0])
+        ys = [(before + i + 1) / len(m) * 100 for i in range(len(xs))]
+        ax.step(xs, ys, where="post", color=concert_color(key, data_dir), linewidth=2,
+                label=f"{c['label']}: {c['checked_in']:,} scans, median {c['p50']:+.0f} min, late {c['late'] / c['checked_in']:.0%}")
+    ax.axvline(0, color="0.3", linestyle="--", linewidth=1)
+    ax.axvspan(CHECKIN_EARLY_MIN, CHECKIN_LATE_MIN, color="0.85", alpha=0.5, linewidth=0)
+    ax.set_xlim(*window)
+    ax.set_ylim(0, 100)
+    ax.set_xlabel("Minutes relative to concert start (first scan per ticket)")
+    ax.set_ylabel("% of check-ins")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8, loc="upper left")
+    filename = filename or f"checkin-timing-{_join_slugs(c['label'] for c in data)}.png"
+    _finish_figure(fig, "Check-in timing",
+                   f"Cumulative share of checked-in tickets. Shaded = on time ({-CHECKIN_EARLY_MIN} min before to {CHECKIN_LATE_MIN} min after start).", filename)
+    return {"file": filename, "timing": data}
+
+
+# ─── Repeat customers ────────────────────────────────────────────────────────
+
+def _person_key(row):
+    profile = row.get("profile") or {}
+    email = (profile.get("email") or "").strip().lower()
+    if email:
+        return email
+    name = (profile.get("name") or "").strip().lower()
+    return f"name:{name}" if name else None
+
+
+def repeat_customers(concerts=None, checked_in_only=True, data_dir=None):
+    """How many people came to 1, 2, 3... concerts (dates of a series count once).
+
+    People are matched by email (falling back to name). checked_in_only counts door
+    scans; otherwise any active ticket counts. Returns counts only, no PII.
+    """
+    groups = _resolve_concerts(concerts, data_dir) if concerts else _all_concerts(data_dir)
+    seen = defaultdict(set)
+    for c in groups:
+        for e in c["event_ids"]:
+            for row in active_attendees(e, data_dir):
+                if checked_in_only and not row.get("checked_in"):
+                    continue
+                key = _person_key(row)
+                if key:
+                    seen[key].add(c["key"])
+    dist = Counter(len(v) for v in seen.values())
+    people = len(seen)
+    return {
+        "concerts": len(groups),
+        "checked_in_only": checked_in_only,
+        "people": people,
+        "repeat_people": people - dist.get(1, 0),
+        "distribution": {k: dist[k] for k in sorted(dist)},
+    }
+
+
+def chart_repeat_customers(concerts=None, filename=None, data_dir=None):
+    """Standard repeat-customer chart: people by number of concerts, checked in vs ticket holders."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    came = repeat_customers(concerts, True, data_dir)
+    held = repeat_customers(concerts, False, data_dir)
+    ks = sorted(set(came["distribution"]) | set(held["distribution"]))
+    fig, ax = plt.subplots(1, 1, figsize=(10, 4.2))
+    for off, data, color, name in ((-0.2, came, "#3b6fb6", "Checked in"), (0.2, held, "#b0b0b0", "Had a ticket")):
+        vals = [data["distribution"].get(k, 0) for k in ks]
+        bars = ax.bar([k + off for k in ks], vals, width=0.4, color=color,
+                      label=f"{name}: {data['people']:,} people, {data['repeat_people']:,} repeat ({data['repeat_people'] / max(1, data['people']):.0%})")
+        for bar, v in zip(bars, vals):
+            ax.text(bar.get_x() + bar.get_width() / 2, v, f"{v:,}", ha="center", va="bottom", fontsize=7)
+    ax.set_xticks(ks)
+    ax.set_xlabel("Number of concerts")
+    ax.set_ylabel("People")
+    ax.set_yscale("log")
+    ax.grid(True, axis="y", alpha=0.3)
+    ax.legend(fontsize=8, loc="upper right")
+    filename = filename or "repeat-customers.png"
+    _finish_figure(fig, "Repeat audience",
+                   f"People matched by email across {came['concerts']} concerts (multi-date runs count once). Log scale.", filename)
+    return {"file": filename, "checked_in": came, "ticket_holders": held}
+
+
+# ─── Fixed report ────────────────────────────────────────────────────────────
+
+def default_report_concert(data_dir=None):
+    """Soonest concert that hasn't ended yet, else the most recent one."""
+    groups = _all_concerts(data_dir)
+    live = [c for c in groups if not _concert_ended(c, _concert_as_of(c, None, data_dir), data_dir)]
+    if live:
+        return sorted(live, key=lambda c: c["start"])[0]["event_ids"][0]
+    return sorted(groups, key=lambda c: c["start"])[-1]["event_ids"][0]
+
+
+def sales_report(spec=None, as_of=None, data_dir=None):
+    """Fixed sales report: the same charts and summary every time, no free-form choices.
+
+    Live concert: pace vs comparables, projection, daily sales, sources.
+    Ended concert: pace vs comparables, daily sales, sources, check-in timing.
+    Returns {"label", "files", "summary"} where summary is ready-to-post Markdown.
+    """
+    eid = concert(spec, data_dir)["event_ids"][0] if spec else default_report_concert(data_dir)
+    c = concert(eid, data_dir)
+    as_of_dt = _concert_as_of(c, as_of, data_dir)
+    ended = _concert_ended(c, as_of_dt, data_dir)
+    comps = default_comparables(eid, data_dir=data_dir)
+    comp_labels = [concert(x, data_dir)["label"] for x in comps]
+    files = []
+    pace = chart_sales_pace([eid] + comps, ("all", "paid"), as_of=as_of, data_dir=data_dir)
+    files.append(pace["file"])
+    proj = None
+    if not ended:
+        proj = chart_sales_projection(eid, comps, ("free", "paid"), as_of=as_of, data_dir=data_dir)
+        files.append(proj["file"])
+    files.append(chart_daily_sales(eid, 30, as_of, data_dir=data_dir)["file"])
+    src = chart_sources(eid, 10, 7, as_of, data_dir=data_dir)
+    files.append(src["file"])
+    if ended:
+        files.append(chart_checkin_timing([eid] + comps, data_dir=data_dir)["file"])
+
+    ov = series_overview(eid, as_of=as_of, data_dir=data_dir)
+    when = to_local(as_of_dt, eid, data_dir).strftime("%a %b %d, %I:%M %p %Z")
+    lines = [f"**Sales report: {c['label']}** (data as of {when})"]
+    for d in ov["dates"]:
+        lines.append(f"- {d['label']}: {d['registered']:,} registered ({d['sells']}), {d['checked_in']:,} checked in")
+    all_panel = pace["panels"]["all"]
+    ref = all_panel["reference_tminus"]
+    if ref is not None:
+        mine = next(x for x in all_panel["concerts"] if x["event_ids"][0] in c["event_ids"])
+        others = [x for x in all_panel["concerts"] if x is not mine]
+        lines.append(f"- Same point (T-{ref:g} days): {mine['at_reference']:,} vs " + ", ".join(f"{x['label']} {x['at_reference']:,}" for x in others))
+        lines.append(f"- Last 7 days: {mine['velocity_7d_at_reference']}/day vs " + ", ".join(f"{x['label']} {x['velocity_7d_at_reference']}/day" for x in others))
+    else:
+        mine = next(x for x in all_panel["concerts"] if x["event_ids"][0] in c["event_ids"])
+        others = [x for x in all_panel["concerts"] if x is not mine]
+        if others:
+            lines.append(f"- Final registrations: {mine['final']:,} vs " + ", ".join(f"{x['label']} {x['final']:,}" for x in others))
+    if proj:
+        for b, e in proj["projection"]["buckets"].items():
+            if e.get("mid") is not None:
+                cap = f", capacity {e['capacity']:,}" if e.get("capacity") else ""
+                sell = f", sells out ~T-{e['sells_out_by']}" if e.get("sells_out_by") is not None else ""
+                lines.append(f"- Projected final {b}: {e['mid']:,} (range {e['low']:,} to {e['high']:,}{cap}{sell})")
+    top = [r for r in sorted(src["sources"]["sources"], key=lambda r: -r["recent"]) if r["recent"] and not r["source"].startswith("other (")][:3]
+    if top:
+        lines.append("- Top sources last 7 days: " + ", ".join(f"{r['source']} {r['recent']:,}" for r in top))
+    if comp_labels:
+        lines.append(f"Compared with: {', '.join(comp_labels)}.")
+    return {"label": c["label"], "files": files, "summary": "\n".join(lines)}
 `;
 
 export function eventbriteKernelPrelude(): string {

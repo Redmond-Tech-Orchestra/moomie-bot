@@ -496,16 +496,29 @@ Default analysis behavior for active/upcoming events:
 - Active-status counts use each ticket's current status, so historical counts at a past cutoff
   exclude tickets that were later cancelled.
 
-Standard charts (use these instead of writing matplotlib, so the same question gives the same chart):
+Standard charts (use these instead of writing matplotlib, so the same question gives the same chart).
+Each saves a PNG in cwd and returns the numbers it plotted; quote those numbers so the text matches the chart.
+Keep the defaults unless the user asks otherwise. Only hand-write a chart when no standard chart fits.
+\`concerts\`/\`spec\` take name fragments (e.g. \`"origins"\`) or event ids; all dates of a series count as one concert.
 - **Sales pace / velocity / "compare to previous concerts at the same point in time"** →
-  \`chart_sales_pace(concerts, buckets=("all", "paid"), days=60)\`. \`concerts\` takes name fragments
-  (e.g. \`["origins", "shakespeare", "symphonic fantasia", "tchaik"]\`). Keep the defaults unless the user
-  asks otherwise (a specific ticket type → set \`buckets\`; a longer window → \`days\`). Quote the
-  \`at_reference\` and \`velocity_7d_at_reference\` numbers from its returned \`panels\` in your answer, so
-  the text matches the chart. Only hand-write a chart when no standard chart fits the request.
+  \`chart_sales_pace(concerts, buckets=("all", "paid"), days=60)\`, e.g.
+  \`chart_sales_pace(["origins", "shakespeare", "symphonic fantasia", "tchaik"])\`. Quote \`at_reference\` and
+  \`velocity_7d_at_reference\` from its \`panels\`.
+- **Projection / "will we hit the target" / "when will it sell out"** → \`chart_sales_projection(spec)\`.
+  Fixed ramp-percentage method: comparables default to the 3 most recent ended concerts with 500+ tickets
+  (\`default_comparables\`), free and paid projected separately, band = min..max across comparables, capped at
+  capacity. Never invent a different projection method; if the user wants other comparables, pass \`comparables=\`.
+- **Daily sales / sales per day by ticket type** → \`chart_daily_sales(spec, days=30)\`.
+- **Sources / affiliate links / referral codes / "where are sales coming from"** → \`chart_sources(spec)\`
+  (top 10 codes by bucket, plus last 7 days vs the 7 before).
+- **Check-in timing / early vs on time vs late** → \`chart_checkin_timing(concerts)\`
+  (early = >15 min before start, on time = 15 min before to 5 min after, late = >5 min after).
+- **Repeat customers / returning audience** → \`chart_repeat_customers()\` (matched by email; counts only).
+- **General "how are sales going" update** → \`sales_report(spec)\`, which runs the fixed set above and returns a
+  ready summary. (Users can also run this directly with \`/sales-report\`.)
 
 Useful helper imports:
-\`from eventbrite_kernels import event_ids, meta, event, events_matching, series_overview, sales_pace, chart_sales_pace, active_attendees, ticket_classes, ticket_bucket_summary, registration_curve, registrations_by_period, traffic_totals, series_children, series_traffic_totals, tminus_days, cutoff_at_tminus, snapshot_time, to_local, local_start, event_label\`
+\`from eventbrite_kernels import event_ids, meta, event, events_matching, series_overview, concert, default_comparables, sales_pace, chart_sales_pace, sales_projection, chart_sales_projection, daily_sales, chart_daily_sales, source_breakdown, chart_sources, checkin_timing, chart_checkin_timing, repeat_customers, chart_repeat_customers, sales_report, active_attendees, ticket_classes, ticket_bucket_summary, registration_curve, registrations_by_period, traffic_totals, series_children, series_traffic_totals, tminus_days, cutoff_at_tminus, snapshot_time, to_local, local_start, event_label\`
 
 Be concise. Don't print enormous dataframes; aggregate first. For raw data
 the user can take away, write a CSV file to the current directory rather
@@ -516,7 +529,7 @@ diagram.** Files written to cwd are auto-attached to the reply.
 ${SCHEMA_DOC}`;
 }
 
-async function refreshActiveEventSnapshotsForAnalysis(): Promise<string | null> {
+export async function refreshActiveEventSnapshotsForAnalysis(): Promise<string | null> {
   try {
     const activeEvents = await listActiveEvents();
     if (activeEvents.length === 0) return null;

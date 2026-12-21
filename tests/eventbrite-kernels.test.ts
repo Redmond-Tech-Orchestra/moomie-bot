@@ -34,33 +34,48 @@ function attendee(id: string, classId: string, className: string, created: strin
     refunded: !active,
     cancelled: false,
     checked_in: false,
+    profile: { email: (opts.email as string) ?? `${id}@example.test` },
     costs: { base_price: { major_value: price }, gross: { major_value: gross } },
   };
 }
 
-function writeEvent(root: string, id: string, start: { utc: string; local: string }, end: string, classes: Json[], rows: Json[], seriesPageviews: number, trafficRetrieved: string): void {
+function writeEvent(root: string, id: string, start: { utc: string; local: string }, end: string, classes: Json[], rows: Json[], seriesPageviews: number, trafficRetrieved: string, opts: { name?: string; seriesId?: string; frozen?: boolean; snapshot?: string } = {}): void {
   const dir = path.join(root, 'events', id);
   fs.mkdirSync(path.join(dir, 'reports'), { recursive: true });
   const write = (file: string, data: unknown) => fs.writeFileSync(path.join(dir, file), JSON.stringify(data));
-  write('_meta.json', { event_id: id, event_name: NAME, synced_at: SNAPSHOT, frozen: false });
+  const name = opts.name ?? NAME;
+  const seriesId = opts.seriesId === undefined ? '900' : opts.seriesId;
+  const snapshot = opts.snapshot ?? SNAPSHOT;
+  write('_meta.json', { event_id: id, event_name: name, synced_at: snapshot, frozen: opts.frozen ?? false });
   write('event.json', {
     id,
-    name: { text: NAME },
-    series_id: '900',
-    is_series: true,
+    name: { text: name },
+    ...(seriesId ? { series_id: seriesId, is_series: true } : {}),
     start: { ...start, timezone: 'America/Los_Angeles' },
     end: { utc: end },
   });
   write('ticket_classes.json', { pagination: {}, ticket_classes: classes });
-  write('attendees.json', { retrieved_at: SNAPSHOT, items: rows });
+  write('attendees.json', { retrieved_at: snapshot, items: rows });
   write('orders.json', { items: [] });
   write('reports/traffic_conversion.json', {
     retrieved_at: trafficRetrieved,
     event_id: id,
-    series_id: '900',
+    series_id: seriesId,
     event_report: { report_event_id: id, totals: { traffic_pageviews: 5, attendee_quantity: rows.length, orders_sold: rows.length } },
-    series_report: { report_event_id: '900', totals: { traffic_pageviews: seriesPageviews } },
+    series_report: seriesId ? { report_event_id: seriesId, totals: { traffic_pageviews: seriesPageviews } } : {},
   });
+}
+
+// An ended single-date concert: 10 free tickets 30 days out, 10 more 10 days out (final 20).
+// One buyer (t10) also holds a ticket to the July run.
+function addPastConcert(root: string): void {
+  const rows = [
+    ...Array.from({ length: 10 }, (_, i) => attendee(`p1${i}`, '71', 'General Admission (Free)', '2026-03-05T18:00:00Z', i === 0 ? { email: 't10@example.test' } : {})),
+    ...Array.from({ length: 10 }, (_, i) => attendee(`p2${i}`, '71', 'General Admission (Free)', '2026-03-25T18:00:00Z')),
+  ];
+  writeEvent(root, '700', { utc: '2026-04-04T23:00:00Z', local: '2026-04-04T16:00:00' }, '2026-04-05T01:00:00Z',
+    [{ id: '71', name: 'General Admission (Free)', free: true, hidden: false, quantity_total: 500 }],
+    rows, 0, '2026-04-06T00:00:00Z', { name: 'Spring Concert', seriesId: '', frozen: true, snapshot: '2026-04-06T00:00:00Z' });
 }
 
 // Mirrors the July 2026 run: same-named free Thursday and paid Saturday dates in one
@@ -162,4 +177,31 @@ test('sales_pace combines a series into one concert and compares at the live t-m
   const curve = run.curve as Array<[number, number]>;
   assert.deepEqual(curve[0], [30, 6]);
   assert.ok(curve.every(([d]) => d >= 21.7), 'a live curve stops at the snapshot instead of flattening to day 0');
+});
+
+test('sales_projection scales today by the comparable ramp and ignores placeholder capacity', { skip: !PYTHON && 'python3 not available' }, (t) => {
+  const root = julySeriesFixture();
+  addPastConcert(root);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const out = runKernels(root, 'print(json.dumps(sales_projection("901", comparables=["700"], buckets=("free",)), default=str))');
+
+  const free = (out.buckets as Record<string, Json>).free;
+  assert.equal(free.current, 15);
+  assert.equal(free.capacity, 970, "Saturday's hidden 0-sale free class is not real capacity");
+  assert.deepEqual(free.by_comparable, [{ label: 'Spring Concert', pct_at_tminus: 50, projected_final: 30 }]);
+  assert.equal(free.mid, 30);
+  assert.equal(free.low, 30);
+  assert.equal(free.high, 30);
+});
+
+test('repeat_customers counts a series once and matches people by email', { skip: !PYTHON && 'python3 not available' }, (t) => {
+  const root = julySeriesFixture();
+  addPastConcert(root);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const out = runKernels(root, 'print(json.dumps(repeat_customers(checked_in_only=False), default=str))');
+
+  assert.equal(out.concerts, 2);
+  assert.equal(out.people, 19 + 20 - 1);
+  assert.equal(out.repeat_people, 1);
+  assert.deepEqual(out.distribution, { 1: 37, 2: 1 });
 });
