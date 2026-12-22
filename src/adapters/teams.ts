@@ -118,10 +118,22 @@ async function handleMessage(turnContext: TurnContext): Promise<void> {
 }
 
 export async function startTeams(app: import('express').Express): Promise<void> {
+  // Without an app ID and password the Bot Framework skips caller authentication,
+  // so leave the endpoint unregistered rather than accept anonymous requests.
+  if (!process.env.TEAMS_APP_ID?.trim() || !process.env.TEAMS_APP_PASSWORD?.trim()) {
+    log.info('Teams disabled: TEAMS_APP_ID and TEAMS_APP_PASSWORD are not set');
+    return;
+  }
+
   app.post('/api/messages', async (req, res) => {
-    await adapter.process(req, res, async (turnContext) => {
-      await handleMessage(turnContext);
-    });
+    try {
+      await adapter.process(req, res, async (turnContext) => {
+        await handleMessage(turnContext);
+      });
+    } catch (err) {
+      log.warn('Rejected Teams request:', err instanceof Error ? err.message : err);
+      if (!res.headersSent) res.status(400).end();
+    }
   });
 
   log.info('Bot endpoint registered at /api/messages');

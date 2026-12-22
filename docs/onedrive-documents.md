@@ -26,10 +26,10 @@ from the current version. Three chat tools are added when this is configured:
   `next_offset`. Excel cells formatted as dates or times are shown as
   `2027-03-01` and `6:00 PM`. Scanned PDFs have no text to read. Legacy
   `.doc`/`.xls`/`.ppt` files are not supported; save them in the newer format.
-- **Who can see what.** Anyone who can chat with Moomie can ask her to read
-  any file in the library you grant. Only grant a library whose contents are
-  fine for every orchestra member to see. Keep HR, finance or donor files in a
-  different site.
+- **Who can see what.** Any member of the orchestra's Discord server can ask
+  Moomie to read any file in the library you grant, in a channel or by DM.
+  Only grant a library whose contents are fine for every server member to see.
+  Keep HR, finance or donor files in a different site.
 
 ### Why some things work the way they do
 
