@@ -1,4 +1,5 @@
 import { getDb, registerMigration } from '../../db.js';
+import { TRACKER_SWIMLANE_DATE } from '../../config.js';
 
 // ─── Schema ──────────────────────────────────────────────────────────────────
 
@@ -286,17 +287,67 @@ export function getOpenItemsForEvent(eventId: number): TrackerItem[] {
     .all(eventId) as TrackerItem[];
 }
 
-export function getStaleItems(staleDays: number = 14): TrackerItem[] {
+export const STALE_DAYS = 14;
+
+const seattleDateFormat = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+/** Today's date (YYYY-MM-DD) in Seattle, where events take place. */
+export function seattleToday(now: Date = new Date()): string {
+  return seattleDateFormat.format(now);
+}
+
+// A dated (non-swimlane) event is over once archived or once its last day is before today.
+const EVENT_ENDED_SQL = `(e.id IS NOT NULL AND COALESCE(e.date, '') != @swimlane
+  AND (e.archived = 1 OR COALESCE(e.end_date, e.date) < @today))`;
+
+/**
+ * Unresolved items that are stale: no activity for `staleDays`, or their event
+ * has ended or been archived. Computed on read; item status is not changed.
+ */
+export function getStaleItems(staleDays: number = STALE_DAYS, now: Date = new Date()): TrackerItem[] {
   return getDb()
     .prepare(`
       SELECT i.* FROM items i
-      JOIN events e ON i.event_id = e.id
-      WHERE i.status = 'open'
-        AND e.archived = 0
-        AND (i.last_mentioned IS NULL OR i.last_mentioned < datetime('now', ?))
-      ORDER BY i.target_date
+      LEFT JOIN events e ON i.event_id = e.id
+      WHERE i.status IN ('open', 'stale')
+        AND (
+          i.status = 'stale'
+          OR COALESCE(i.last_mentioned, i.created_at) <= datetime(@now, @window)
+          OR ${EVENT_ENDED_SQL}
+        )
+      ORDER BY i.event_id, i.target_date, i.id
     `)
-    .all(`-${staleDays} days`) as TrackerItem[];
+    .all({
+      now: now.toISOString().replace('T', ' ').slice(0, 19),
+      window: `-${staleDays} days`,
+      swimlane: TRACKER_SWIMLANE_DATE,
+      today: seattleToday(now),
+    }) as TrackerItem[];
+}
+
+/** Ended or archived dated events that still have unresolved items, most recent first. */
+export function getEndedEventsWithOpenItems(now: Date = new Date()): TrackerEvent[] {
+  return getDb()
+    .prepare(`
+      SELECT e.* FROM events e
+      WHERE ${EVENT_ENDED_SQL}
+        AND EXISTS (SELECT 1 FROM items i WHERE i.event_id = e.id AND i.status IN ('open', 'stale'))
+      ORDER BY COALESCE(e.end_date, e.date) DESC, e.id DESC
+    `)
+    .all({ swimlane: TRACKER_SWIMLANE_DATE, today: seattleToday(now) }) as TrackerEvent[];
+}
+
+/** Open items on dated events whose last day is before today. */
+export function getOpenItemsForPastEvents(now: Date = new Date()): TrackerItem[] {
+  return getDb()
+    .prepare(`
+      SELECT i.* FROM items i JOIN events e ON i.event_id = e.id
+      WHERE i.status = 'open' AND e.date IS NOT NULL AND e.date != @swimlane
+        AND COALESCE(e.end_date, e.date) < @today
+    `)
+    .all({ swimlane: TRACKER_SWIMLANE_DATE, today: seattleToday(now) }) as TrackerItem[];
 }
 
 export function createItem(item: { event_id: number | null; description: string; owner_id?: string; owner_name?: string; target_date?: string; source: string; source_channel?: string; source_date?: string; source_message_id?: string }): number {
@@ -311,7 +362,7 @@ export function getItemById(id: number): TrackerItem | undefined {
 }
 
 export function markItemDone(id: number): void {
-  getDb().prepare(`UPDATE items SET status = 'done' WHERE id = ?`).run(id);
+  getDb().prepare(`UPDATE items SET status = 'done', last_mentioned = datetime('now') WHERE id = ?`).run(id);
 }
 
 export function markItemDismissed(id: number): void {
@@ -328,12 +379,20 @@ export function isTrackerThread(threadId: string): boolean {
   return !!getDb().prepare(`SELECT 1 FROM items WHERE thread_id = ? LIMIT 1`).get(threadId);
 }
 
+export function getOpenItemIdsForThread(threadId: string): number[] {
+  return getDb().prepare(`SELECT id FROM items WHERE thread_id = ? AND status = 'open'`)
+    .pluck().all(threadId) as number[];
+}
+
 export function markItemStale(id: number): void {
   getDb().prepare(`UPDATE items SET status = 'stale' WHERE id = ?`).run(id);
 }
 
 export function updateItemLastMentioned(id: number): void {
-  getDb().prepare(`UPDATE items SET last_mentioned = datetime('now') WHERE id = ?`).run(id);
+  getDb().prepare(`
+    UPDATE items SET last_mentioned = datetime('now'), status = CASE WHEN status = 'stale' THEN 'open' ELSE status END
+    WHERE id = ? AND status NOT IN ('done', 'dismissed')
+  `).run(id);
 }
 
 export function getOrphanItems(): TrackerItem[] {

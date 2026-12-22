@@ -24,6 +24,8 @@ backups, deploy flows, request diagrams), see the
 
 **Event Watcher** — Auto-detects new channels in the "Performances" category, parses event names/dates, and tracks each performance channel as its own board swimlane. Categories listed in `TRACKER_SWIMLANE_CATEGORY_IDS` are tracked as aggregate ongoing swimlanes; by default these are Logistics, Marketing, Technology, and Librarians. `TRACKER_IGNORED_CHANNEL_IDS` excludes channels such as moomie-thinking and bots from category-lane attribution. Archives events when channels move to "Archived."
 
+**Tracker staleness:** Moomie never posts or DMs about stale items. Items with no activity for 14 days, or whose event has ended or been archived, show in a **Stale** section on `/board`. Ended events with unresolved items are listed after the active swimlanes, and `query_items` can filter by `stale`. Activity resets when someone writes `item #123`, discusses the item in a conversation the watcher processes, or replies in a tracking thread for that item alone. After an event's last day in Seattle, clearly day-of tasks such as group photos, parking passes, and day-of logistics are dismissed. These dismissals are logged without posting a message.
+
 **Website Agent** — When `/website` is used, the full pipeline runs: issue creation → coding agent (Codex CLI) → branch + PR → user notification.
 
 ## Architecture
@@ -249,6 +251,8 @@ return the checkout to the intended branch after recovery.
 5. Events: **Issues**, **Pull requests**
 
 The bot triggers on the `moomie-bot` label being added to an issue. Only org members can trigger the agent.
+
+To resolve a tracker item when a PR merges into the default branch of an organization repository, put `tracker item #123` in the PR title or body. Bare `#123` is a GitHub reference and does not resolve a tracker item. This only applies to signed merge webhooks received after deployment; it does not scan past PRs.
 
 ## Memory and Concert Sync
 

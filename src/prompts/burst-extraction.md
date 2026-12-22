@@ -108,6 +108,8 @@ Look for:
 - Outcomes that resolve a pending question ("Joshua said November 12 works")
 - Actions that make a tracked item redundant
 
+In `mentioned_item_ids`, list open tracker item IDs clearly discussed in the transcript, including progress, blockers, and requests for status. Only use IDs from the open items list. A matching topic alone is not enough. Mentioning an item is not evidence that it is done.
+
 ## Nudge Detection
 
 Identify moments where the conversation NEEDS a nudge — where you as a project coordinator should step in. Look for:
@@ -162,6 +164,7 @@ Return JSON only:
       "source_line": 7
     }
   ],
+  "mentioned_item_ids": [123],
   "nudges": [
     {
       "type": "decision_needed | needs_owner | stalled_question | rehashed_topic | deadline_approaching",
@@ -173,4 +176,4 @@ Return JSON only:
 }
 ```
 
-If nothing actionable: `{ "items": [], "completions": [], "nudges": [] }`
+If nothing applies: `{ "items": [], "completions": [], "mentioned_item_ids": [], "nudges": [] }`
