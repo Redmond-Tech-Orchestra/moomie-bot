@@ -30,6 +30,8 @@ backups, deploy flows, request diagrams), see the
 
 **Concert documents (optional)**: Moomie can list, search and read files in one SharePoint/OneDrive document library (setlists, run-of-show, rehearsal timings) through Microsoft Graph. Access is read-only, app-only and limited to the one site or library an admin grants. Files are fetched live on every question and never stored. Setup: [docs/onedrive-documents.md](docs/onedrive-documents.md).
 
+**Who can use Moomie:** only the orchestra's Discord server (`DISCORD_GUILD_ID`). She answers messages, commands, buttons and menus in that server, and DMs from its members. Everything else is ignored, and she leaves any other server she is added to (only once she has confirmed she is in the orchestra's, so a wrong `DISCORD_GUILD_ID` can't make her leave it). Inside the server there are no further limits on chat tools: any member can read concert documents and ticket sales. In the [Discord Developer Portal](https://discord.com/developers/applications), keep **Bot > Public Bot** off and **Installation > User Install** unchecked so only server admins can add her. The Teams endpoint is only enabled when `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD` are both set.
+
 ## Architecture
 
 ```

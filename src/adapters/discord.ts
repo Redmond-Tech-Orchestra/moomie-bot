@@ -1,5 +1,5 @@
 import { Client, GatewayIntentBits, Partials } from 'discord.js';
-import type { ChatInputCommandInteraction, ButtonInteraction, ModalSubmitInteraction, GuildMemberRoleManager, ThreadChannel } from 'discord.js';
+import type { ChatInputCommandInteraction, ButtonInteraction, ModalSubmitInteraction, GuildMemberRoleManager, ThreadChannel, Guild, Interaction } from 'discord.js';
 import {
   ActionRowBuilder,
   AttachmentBuilder,
@@ -26,7 +26,7 @@ import { trackPR } from '../features/coding/issue-tracker.js';
 import { approveAndMerge } from '../features/coding/pr-actions.js';
 import { runRevisionTask } from '../features/coding/job-runner.js';
 import { notifyOnRevisionComplete } from '../features/coding/revision-notifier.js';
-import { GITHUB_OWNER, GITHUB_REPO, GITHUB_BOT_REPO, WEB_APPROVER_ROLE, THINKING_CHANNEL_ID } from '../config.js';
+import { GITHUB_OWNER, GITHUB_REPO, GITHUB_BOT_REPO, WEB_APPROVER_ROLE, THINKING_CHANNEL_ID, DISCORD_GUILD_ID } from '../config.js';
 import type { CommandContext } from '../types.js';
 import { createLogger } from '../logger.js';
 
@@ -43,6 +43,35 @@ export const client = new Client({
   ],
   partials: [Partials.Channel, Partials.Message, Partials.Reaction],
 });
+
+const NOT_ORG_REPLY = 'Moo. I only work for members of the Redmond Tech Orchestra server.';
+
+/**
+ * Moomie serves only the orchestra's server: requests from its channels, and
+ * DMs or user-installed command uses from its members. Her tools read private
+ * org data (docs, ticket sales, the tracker), so everyone else is ignored.
+ */
+async function isOrgRequest(guildId: string | null, userId: string): Promise<boolean> {
+  if (guildId) return guildId === DISCORD_GUILD_ID;
+  const guild = client.guilds.cache.get(DISCORD_GUILD_ID);
+  if (!guild) return false;
+  return (await guild.members.fetch(userId).catch(() => null)) !== null;
+}
+
+async function rejectInteraction(interaction: Interaction): Promise<void> {
+  log.info(`Ignored interaction from user ${interaction.user.id} outside the orchestra server (guild ${interaction.guildId ?? 'DM'})`);
+  try {
+    if (interaction.isAutocomplete()) await interaction.respond([]);
+    else if (interaction.isRepliable()) await interaction.reply({ content: NOT_ORG_REPLY, ephemeral: true });
+  } catch { /* interaction may have expired */ }
+}
+
+/** Leave any server other than the orchestra's, once we know we're in the orchestra's. */
+async function leaveIfForeign(guild: Guild): Promise<void> {
+  if (guild.id === DISCORD_GUILD_ID || !client.guilds.cache.has(DISCORD_GUILD_ID)) return;
+  log.warn(`Leaving server outside the orchestra: ${guild.name} (${guild.id})`);
+  await guild.leave().catch((err) => log.error(`Failed to leave server ${guild.id}:`, err));
+}
 
 /**
  * Parse Discord mentions from raw input and return cleaned text + overrides.
@@ -141,13 +170,24 @@ export async function startDiscord(): Promise<void> {
 
   client.once('ready', async () => {
     log.info(`Logged in as ${client.user!.tag}`);
+    if (!client.guilds.cache.has(DISCORD_GUILD_ID)) {
+      log.error(`Not a member of the configured orchestra server ${DISCORD_GUILD_ID}; check DISCORD_GUILD_ID. Not leaving any servers.`);
+    }
+    for (const guild of client.guilds.cache.values()) await leaveIfForeign(guild);
     initScheduler();
     registerChannelWatcher(client);
     registerConversationWatcher(client);
     await syncEvents(client);
   });
 
+  client.on('guildCreate', (guild) => { void leaveIfForeign(guild); });
+
   client.on('interactionCreate', async (interaction) => {
+    if (!(await isOrgRequest(interaction.guildId, interaction.user.id))) {
+      await rejectInteraction(interaction);
+      return;
+    }
+
     // Handle autocomplete for the 'event' option
     if (interaction.isAutocomplete()) {
       const focused = interaction.options.getFocused(true);
@@ -239,8 +279,13 @@ export async function startDiscord(): Promise<void> {
   // Respond to DMs and mentions with natural language chat
   client.on('messageCreate', async (message) => {
     if (message.author.bot) return;
+    if (message.guildId && message.guildId !== DISCORD_GUILD_ID) return;
 
     const isDM = !message.guild;
+    if (isDM && !(await isOrgRequest(null, message.author.id))) {
+      log.info(`Ignored DM from user ${message.author.id}, who is not in the orchestra server`);
+      return;
+    }
     const isMentioned = message.mentions.has(client.user!, {
       ignoreEveryone: true,
       ignoreRoles: true,
