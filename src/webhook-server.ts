@@ -12,6 +12,7 @@ import { initNotifications, initActivity, notifyUser } from './adapters/index.js
 import { mountMcp } from './features/admin/mcp-server.js';
 import { isDirectLoopbackRequest } from './features/admin/request-origin.js';
 import { getChatTurnStatus, setChatDraining } from './features/chat/active-turns.js';
+import { handleWebsiteMerge } from './features/org-knowledge/sync.js';
 import { PORT, GITHUB_REPO } from './config.js';
 import { createLogger } from './logger.js';
 
@@ -75,6 +76,13 @@ export function startServer(discordClient: Client): express.Express {
 
     if (event === 'pull_request' && payload.action === 'opened') {
       await handlePullRequest(payload.pull_request, payload.repository?.name);
+    }
+
+    if (event === 'pull_request' && payload.action === 'closed' && payload.pull_request?.merged) {
+      // Fire and forget: syncing several places can take a while.
+      handleWebsiteMerge(payload.pull_request, payload.repository?.name).catch((err) => {
+        log.error('Concert sync after website merge failed:', err);
+      });
     }
 
     if (event === 'issue_comment' && payload.action === 'created') {

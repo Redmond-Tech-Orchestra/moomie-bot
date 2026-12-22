@@ -58,6 +58,19 @@ export const MUSIC_ADMIN_ROLE = process.env.MUSIC_ADMIN_ROLE || 'Librarian';
 // Discord role allowed to approve+merge PRs from inside Discord threads.
 // Can be a role name or a snowflake ID.
 export const WEB_APPROVER_ROLE = process.env.WEB_APPROVER_ROLE || 'moomie:web-approvers';
+// Discord role allowed to forget/edit Moomie's shared memory notes via /memory.
+export const MEMORY_ADMIN_ROLE = process.env.MEMORY_ADMIN_ROLE || WEB_APPROVER_ROLE;
+
+// Concert knowledge sync. The website's src/content/concerts.json (+ venues.json)
+// is the source of truth; merged website PRs touching it fan out to the Roadmap
+// issue + project, the Discord scheduled event, and a pinned channel summary.
+export const CONCERT_SYNC_ENABLED = process.env.CONCERT_SYNC_ENABLED !== 'false';
+export const ROADMAP_REPO = process.env.ROADMAP_REPO || 'Roadmap';
+// Org Projects (v2) number for "Concert Schedule". Empty disables project field
+// updates. Writing needs the GitHub App's "Organization projects: read & write".
+export const ROADMAP_PROJECT_NUMBER = process.env.ROADMAP_PROJECT_NUMBER ?? '1';
+export const WEBSITE_CONTENT_DIR = 'src/content';
+export const WEBSITE_URL = (process.env.WEBSITE_URL || 'https://redmondtechorchestra.org').replace(/\/+$/, '');
 
 // Coding agent (Codex CLI is the only one)
 export const AGENT_WORKSPACE = process.env.AGENT_WORKSPACE || './workspace';
