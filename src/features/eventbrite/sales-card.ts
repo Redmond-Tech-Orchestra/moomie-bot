@@ -1,38 +1,30 @@
-import { localDate, parseShows, zonedTime, type Concert } from '../org-knowledge/concerts.js';
+import { localDate, zonedTime } from '../org-knowledge/concerts.js';
 
-type EventDate = { id: string; series_id: string | null; name: string; start_utc: string };
+type EventDate = { id: string; series_id: string | null; status: string };
 
-export function matchSalesConcert(event: EventDate, concerts: Concert[]): Concert | undefined {
-  const start = new Date(event.start_utc);
-  if (!Number.isFinite(start.getTime())) return undefined;
-  const date = localDate(start);
-  const normalize = (name: string) => name.normalize('NFKC').trim().toLowerCase();
-  const matches = concerts.flatMap((concert) => {
-    const shows = parseShows(concert).filter((show) => show.date === date);
-    if (!shows.length) return [];
-    const ticketId = concert.ticketsUrl?.match(/-tickets-(\d+)(?:[/?#]|$)/)?.[1];
-    if (ticketId && (ticketId === event.id || ticketId === event.series_id)) return [{ concert, rank: 3 }];
-    if (normalize(concert.title) === normalize(event.name)) return [{ concert, rank: 2 }];
-    if (shows.some((show) => show.start?.getTime() === start.getTime())) return [{ concert, rank: 1 }];
-    return [];
-  }).sort((a, b) => b.rank - a.rank);
-  const [best, next] = matches;
-  return best && best.rank !== next?.rank ? best.concert : undefined;
+export function salesCardEventId(input: string): string | undefined {
+  const value = input.trim();
+  if (/^\d+$/.test(value)) return value;
+  const url = URL.parse(value);
+  if (!url || !['https:', 'http:'].includes(url.protocol)
+    || !/^(?:www\.)?eventbrite\.(?:com|ca|co\.uk|com\.au|de|fr|ie|it|es|nl)$/.test(url.hostname)) return undefined;
+  const queryId = url.searchParams.get('eid');
+  return /\/e\/(?:[^/]+-)?(\d+)\/?$/.exec(url.pathname)?.[1]
+    ?? (queryId && /^\d+$/.test(queryId) ? queryId : undefined);
 }
 
-export function liveSalesByConcert(
-  events: (EventDate & { end_utc: string; status: string })[], concerts: Concert[], now: Date,
-): Map<string, string[]> {
-  const byConcert = new Map<string, string[]>();
-  for (const event of events) {
-    if (event.status !== 'live' || !(Date.parse(event.end_utc) > now.getTime())) continue;
-    const concert = matchSalesConcert(event, concerts);
-    if (!concert) continue;
-    const ids = byConcert.get(concert.id) ?? [];
-    ids.push(event.id);
-    byConcert.set(concert.id, ids);
+export function canLinkSalesDate(event: EventDate): boolean {
+  return ['live', 'draft', 'started'].includes(event.status);
+}
+
+export function salesCardDateIds(id: string, events: EventDate[]): string[] {
+  const children = events.filter((event) => event.series_id === id && event.id !== id);
+  if (children.length) {
+    if (!children.some(canLinkSalesDate)) return [];
+    return [...new Set(children.filter((event) =>
+      canLinkSalesDate(event) || ['completed', 'ended'].includes(event.status)).map((event) => event.id))];
   }
-  return byConcert;
+  return events.some((event) => event.id === id && canLinkSalesDate(event)) ? [id] : [];
 }
 
 export function salesCardRunDay(now: Date, catchUp: boolean, lastRun?: string | null): string | undefined {
@@ -59,6 +51,7 @@ export function formatSalesCard(input: {
   lastDay: number;
   lastWeek: number;
   priorWeek: number;
+  unavailableDates?: Array<{ start: string; status: 'draft' | 'canceled' }>;
   dates: Array<{
     start: string;
     gross: string;
@@ -85,7 +78,11 @@ export function formatSalesCard(input: {
       ...(input.final ? [] : [`Projected final: ${projected.join(', ') || 'not available'}`]),
     ];
   });
-  let description = pace + note;
+  for (const date of input.unavailableDates ?? []) {
+    const label = Number.isFinite(Date.parse(date.start)) ? `**${dateLabel.format(new Date(date.start))}** | ` : '';
+    lines.push(`\n${label}${date.status === 'draft' ? 'Not on sale yet.' : 'Canceled.'}`);
+  }
+  let description = input.dates.length ? pace + note : '';
   for (const line of lines) {
     if (description.length + line.length + updated.length + 36 > 4096) {
       description += '\nAdditional ticket details omitted.';
@@ -94,5 +91,5 @@ export function formatSalesCard(input: {
     description += `\n${line}`;
   }
   const heading = `Ticket sales${input.final ? ' (final)' : ''}: `;
-  return { title: `${heading}${input.title}`.slice(0, 256), description: description + updated };
+  return { title: `${heading}${input.title}`.slice(0, 256), description: description.trimStart() + updated };
 }

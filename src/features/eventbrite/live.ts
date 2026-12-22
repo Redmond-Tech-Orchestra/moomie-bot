@@ -44,7 +44,7 @@ interface TicketClass {
   hidden?: boolean;
 }
 
-interface ActiveEvent {
+export interface ActiveEvent {
   id: string;
   name: string;
   /** Local start (event timezone). Several dates of one run can share a name; this tells them apart. */
@@ -81,9 +81,9 @@ interface LiveEventSales {
 interface OrgEventRaw {
   id: string;
   name: { text: string };
-  start: { utc: string; local?: string; timezone?: string };
+  start: { utc: string; local?: string; timezone?: string } | null;
   series_id?: string;
-  end: { utc: string };
+  end: { utc: string } | null;
   status: string;
   url: string;
 }
@@ -102,6 +102,35 @@ interface ReportsSalesResponse {
   costs?: Record<string, { display?: string }>;
 }
 
+function eventMetadata(event: OrgEventRaw): ActiveEvent {
+  return {
+    id: event.id,
+    name: event.name?.text || `Eventbrite event ${event.id}`,
+    start_local: event.start?.local ?? null,
+    timezone: event.start?.timezone ?? null,
+    series_id: event.series_id ?? null,
+    start_utc: event.start?.utc ?? '',
+    end_utc: event.end?.utc ?? '',
+    status: event.status,
+    url: event.url,
+  };
+}
+
+export function getEventMetadata(eventId: string): Promise<ActiveEvent> {
+  return cached(`event:${eventId}`, LIVE_TTL_MS, async () => (
+    eventMetadata(await getClient().get<OrgEventRaw>(`/events/${eventId}/`))
+  ));
+}
+
+export function listOrganizationEvents(): Promise<ActiveEvent[]> {
+  return cached('org-events', LIVE_TTL_MS, async () => {
+    const { items } = await getClient().getPaginated<OrgEventRaw>(
+      `/organizations/${EVENTBRITE_ORG_ID}/events/?order_by=start_asc`, 'events',
+    );
+    return items.map(eventMetadata);
+  });
+}
+
 /** List all active (non-ended, non-canceled, non-draft) events in the org. */
 export async function listActiveEvents(): Promise<ActiveEvent[]> {
   return cached('active-events', LIVE_TTL_MS, async () => {
@@ -110,17 +139,7 @@ export async function listActiveEvents(): Promise<ActiveEvent[]> {
       `/organizations/${EVENTBRITE_ORG_ID}/events/?status=live&order_by=start_asc`,
       'events',
     );
-    return items.map((e) => ({
-      id: e.id,
-      name: e.name.text,
-      start_local: e.start.local ?? null,
-      timezone: e.start.timezone ?? null,
-      series_id: e.series_id ?? null,
-      start_utc: e.start.utc,
-      end_utc: e.end.utc,
-      status: e.status,
-      url: e.url,
-    }));
+    return items.map(eventMetadata);
   });
 }
 
@@ -128,8 +147,8 @@ export async function listActiveEvents(): Promise<ActiveEvent[]> {
 export async function getLiveSalesForEvent(eventId: string): Promise<LiveEventSales> {
   return cached(`live-sales:${eventId}`, LIVE_TTL_MS, async () => {
     const client = getClient();
-    const [eventBlob, ticketClassesBlob, salesReport, attendeesReport] = await Promise.all([
-      client.get<OrgEventRaw>(`/events/${eventId}/`),
+    const [event, ticketClassesBlob, salesReport, attendeesReport] = await Promise.all([
+      getEventMetadata(eventId),
       client.get<{ ticket_classes: TicketClass[] }>(`/events/${eventId}/ticket_classes/`),
       client.get<ReportsSalesResponse>(
         `/organizations/${EVENTBRITE_ORG_ID}/reports/sales/?event_ids=${eventId}`,
@@ -146,17 +165,7 @@ export async function getLiveSalesForEvent(eventId: string): Promise<LiveEventSa
     ]);
 
     return {
-      event: {
-        id: eventBlob.id,
-        name: eventBlob.name.text,
-        start_local: eventBlob.start.local ?? null,
-        timezone: eventBlob.start.timezone ?? null,
-        series_id: eventBlob.series_id ?? null,
-        start_utc: eventBlob.start.utc,
-        end_utc: eventBlob.end.utc,
-        status: eventBlob.status,
-        url: eventBlob.url,
-      },
+      event,
       sales: {
         gross: salesReport.gross?.display ?? null,
         net: salesReport.net?.display ?? null,

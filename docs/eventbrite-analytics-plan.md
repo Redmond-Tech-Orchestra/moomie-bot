@@ -13,14 +13,14 @@ Temporary planning notes for making Moomie able to reproduce the kind of Eventbr
 
 ## Discord sales cards
 
-Sales cards are opt-in. A member runs `/sales-card mode:on` in the orchestra
-concert channel. Moomie matches tracked dates to a website concert and looks
-for live sales dates in `EVENTBRITE_ORG_ID`. If nothing matches, the command
-replies privately with the reason. A concert can be listed on the website
-before its Eventbrite event is published. In that case, publish the event in
-the configured organization and try again.
+Sales cards are opt-in. A member runs `/sales-card on event:<URL or ID>` in
+the tracked orchestra concert channel and selects an event or series from
+`EVENTBRITE_ORG_ID`. The bot stores the chosen Eventbrite date IDs by Discord
+channel and uses those IDs for scheduled updates. It does not infer links from
+website titles or dates. Run `on` again to add another date or pick up new
+dates added to a series. Draft dates show **Not on sale yet** until published.
 
-The scheduled job edits enabled cards only. `/sales-card mode:off` stops
+The scheduled job edits enabled cards only. `/sales-card off` stops
 updates without removing the pin. A deleted card must be enabled again.
 
 ## Trust Boundary
