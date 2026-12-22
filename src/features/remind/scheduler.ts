@@ -35,6 +35,7 @@ interface ParsedReminder {
 }
 
 let nextTimer: ReturnType<typeof setTimeout> | null = null;
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 export function initScheduler(): void {
   scheduleNext();
@@ -78,6 +79,12 @@ function scheduleNext(): void {
   if (!next) return;
 
   const delay = Math.max(0, next.triggerAt - Date.now());
+
+  // setTimeout fires immediately for delays above 2^31-1 ms (~24.8 days), so wait in chunks.
+  if (delay > MAX_TIMER_DELAY_MS) {
+    nextTimer = setTimeout(scheduleNext, MAX_TIMER_DELAY_MS);
+    return;
+  }
 
   nextTimer = setTimeout(async () => {
     deleteReminder(next.id);
