@@ -1,6 +1,5 @@
-import { localDate, zonedTime } from '../org-knowledge/concerts.js';
-
-type EventDate = { id: string; series_id: string | null; status: string };
+import { localDate, parseShows, zonedTime, type Concert } from '../org-knowledge/concerts.js';
+import type { ActiveEvent } from './live.js';
 
 export function salesCardEventId(input: string): string | undefined {
   const value = input.trim();
@@ -13,18 +12,59 @@ export function salesCardEventId(input: string): string | undefined {
     ?? (queryId && /^\d+$/.test(queryId) ? queryId : undefined);
 }
 
-export function canLinkSalesDate(event: EventDate): boolean {
-  return ['live', 'draft', 'started'].includes(event.status);
+export function salesTitleScore(left: string, right: string): number {
+  const normalize = (value: string) => value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
+    .replace(/[’']/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const a = normalize(left);
+  const b = normalize(right);
+  if (!a || !b) return 0;
+  if (a === b) return 60;
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  const words = new Set(short.split(' '));
+  if (words.size >= 2 && long.startsWith(`${short} `)) return 48;
+  const other = new Set(long.split(' '));
+  return words.size >= 3 && [...words].filter((word) => other.has(word)).length / Math.max(words.size, other.size) >= 0.75 ? 40 : 0;
 }
 
-export function salesCardDateIds(id: string, events: EventDate[]): string[] {
-  const children = events.filter((event) => event.series_id === id && event.id !== id);
-  if (children.length) {
-    if (!children.some(canLinkSalesDate)) return [];
-    return [...new Set(children.filter((event) =>
-      canLinkSalesDate(event) || ['completed', 'ended'].includes(event.status)).map((event) => event.id))];
+export function salesMatch(event: ActiveEvent, concert: Concert) {
+  const start = Date.parse(event.start_utc);
+  const day = Number.isFinite(start) ? localDate(new Date(start)) : undefined;
+  const shows = parseShows(concert).filter((show) => show.date === day);
+  const timed = shows.filter((show) => show.start).sort((a, b) =>
+    Math.abs(a.start!.getTime() - start) - Math.abs(b.start!.getTime() - start));
+  const nearest = timed[0]?.start?.getTime();
+  const time = nearest === start ? 24 : nearest !== undefined && Math.abs(nearest - start) <= 30 * 60_000 ? 12 : 0;
+  const ticketId = concert.ticketsUrl && salesCardEventId(concert.ticketsUrl);
+  const ticket = ticketId && (ticketId === event.id || ticketId === event.series_id);
+  const title = salesTitleScore(event.name, concert.title);
+  const score = (ticket ? 120 : 0) + (shows.length ? 10 + time + title : !day ? title : 0);
+  return { score, slot: timed.length > 1 ? String(nearest) : day ?? event.series_id ?? event.id };
+}
+
+export const SALES_AMBIGUITY_MARGIN = 10;
+export const SALES_AUTO_MIN = 34;
+
+export function rankSalesDates(concert: Concert, events: ActiveEvent[]) {
+  const preferred = (event: ActiveEvent) => Number(['live', 'draft', 'started'].includes(event.status));
+  const ranked = events.filter((event) => !events.some((other) => other.series_id === event.id && other.id !== event.id))
+    .map((event) => ({ event, ...salesMatch(event, concert) }));
+  const matchingSeries = new Set(ranked.filter(({ score }) => score >= SALES_AUTO_MIN)
+    .flatMap(({ event }) => event.series_id ? [event.series_id] : []));
+  return ranked.map((entry) => entry.score || !entry.event.series_id || !matchingSeries.has(entry.event.series_id)
+    ? entry : { ...entry, score: SALES_AUTO_MIN - SALES_AMBIGUITY_MARGIN })
+    .filter(({ score }) => score > 0)
+    .sort((a, b) => b.score - a.score || preferred(b.event) - preferred(a.event));
+}
+
+export function proposeSalesDates(concert: Concert, events: ActiveEvent[]) {
+  const ranked = rankSalesDates(concert, events);
+  const topBySlot = new Map<string, number>();
+  for (const { slot, score } of ranked) {
+    if (!topBySlot.has(slot)) topBySlot.set(slot, score);
   }
-  return events.some((event) => event.id === id && canLinkSalesDate(event)) ? [id] : [];
+  const candidates = ranked.filter(({ slot, score }) => topBySlot.get(slot)! - score <= SALES_AMBIGUITY_MARGIN);
+  const ambiguous = candidates.length > topBySlot.size || candidates.some(({ score }) => score < SALES_AUTO_MIN);
+  return { candidates: candidates.map(({ event }) => event), ambiguous };
 }
 
 export function salesCardRunDay(now: Date, catchUp: boolean, lastRun?: string | null): string | undefined {
@@ -72,8 +112,9 @@ export function formatSalesCard(input: {
       return `${name}: ${n(tier.sold)} / ${tier.capacity === null ? 'unknown' : n(tier.capacity)}`;
     });
     const projected = date.projections.map((p) => `${p.bucket} ${n(p.mid)} (${n(p.low)} to ${n(p.high)})`);
+    const showDate = Number.isFinite(Date.parse(date.start)) ? dateLabel.format(new Date(date.start)) : 'Date unavailable';
     return [
-      `\n**${dateLabel.format(new Date(date.start))}** | Gross: ${date.gross}`,
+      `\n**${showDate}** | Gross: ${date.gross}`,
       ...tiers.map((tier) => `- ${tier}`),
       ...(input.final ? [] : [`Projected final: ${projected.join(', ') || 'not available'}`]),
     ];

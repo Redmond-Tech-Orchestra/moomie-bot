@@ -34,7 +34,7 @@ async function cached<T>(key: string, ttlMs: number, fn: () => Promise<T>): Prom
   return data;
 }
 
-interface TicketClass {
+export interface TicketClass {
   id: string;
   name: string;
   cost?: { display: string; major_value: string };
@@ -78,14 +78,14 @@ interface LiveEventSales {
   cache_ttl_seconds: number;
 }
 
-interface OrgEventRaw {
+export interface OrgEventRaw {
   id: string;
-  name: { text: string };
-  start: { utc: string; local?: string; timezone?: string } | null;
+  name?: { text?: string } | null;
+  start?: { utc?: string; local?: string; timezone?: string } | null;
   series_id?: string;
-  end: { utc: string } | null;
-  status: string;
-  url: string;
+  end?: { utc?: string } | null;
+  status?: string;
+  url?: string;
 }
 
 interface ReportsAttendeesResponse {
@@ -102,7 +102,7 @@ interface ReportsSalesResponse {
   costs?: Record<string, { display?: string }>;
 }
 
-function eventMetadata(event: OrgEventRaw): ActiveEvent {
+export function eventMetadata(event: OrgEventRaw): ActiveEvent {
   return {
     id: event.id,
     name: event.name?.text || `Eventbrite event ${event.id}`,
@@ -111,9 +111,21 @@ function eventMetadata(event: OrgEventRaw): ActiveEvent {
     series_id: event.series_id ?? null,
     start_utc: event.start?.utc ?? '',
     end_utc: event.end?.utc ?? '',
-    status: event.status,
-    url: event.url,
+    status: event.status ?? 'unknown',
+    url: event.url ?? '',
   };
+}
+
+export function toSalesTiers(ticketClasses: TicketClass[]): LiveEventSales['sales']['by_ticket'] {
+  return ticketClasses.map((tc) => ({
+    ticket_class_id: tc.id,
+    name: tc.name,
+    sold: tc.quantity_sold ?? 0,
+    capacity: tc.quantity_total ?? null,
+    remaining: tc.quantity_total != null ? Math.max(0, tc.quantity_total - (tc.quantity_sold ?? 0)) : null,
+    price: tc.cost?.display ?? null,
+    hidden: tc.hidden ?? false,
+  }));
 }
 
 export function getEventMetadata(eventId: string): Promise<ActiveEvent> {
@@ -170,16 +182,7 @@ export async function getLiveSalesForEvent(eventId: string): Promise<LiveEventSa
         gross: salesReport.gross?.display ?? null,
         net: salesReport.net?.display ?? null,
         total_attendees: attendeesReport.attendees?.num_attendees ?? null,
-        by_ticket: (ticketClassesBlob.ticket_classes ?? []).map((tc) => ({
-          ticket_class_id: tc.id,
-          name: tc.name,
-          sold: tc.quantity_sold ?? 0,
-          capacity: tc.quantity_total ?? null,
-          remaining:
-            tc.quantity_total != null ? Math.max(0, tc.quantity_total - (tc.quantity_sold ?? 0)) : null,
-          price: tc.cost?.display ?? null,
-          hidden: tc.hidden ?? false,
-        })),
+        by_ticket: toSalesTiers(ticketClassesBlob.ticket_classes ?? []),
       },
       retrieved_at: new Date().toISOString(),
       cache_ttl_seconds: LIVE_TTL_MS / 1000,

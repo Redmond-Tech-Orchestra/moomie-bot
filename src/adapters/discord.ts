@@ -10,7 +10,7 @@ import {
 } from 'discord.js';
 import { loadCommands } from '../commands/slash-commands.js';
 import { handlers } from '../commands/command-registry.js';
-import { autocompleteSalesCard, name as salesCardCommand } from '../features/eventbrite/handle-sales-card.js';
+import { handleSalesCardComponent, isSalesCardComponent } from '../features/eventbrite/handle-sales-card.js';
 import { initScheduler } from '../features/remind/scheduler.js';
 import { syncEvents, registerChannelWatcher } from '../features/tracker/event-watcher.js';
 import { autocompleteEvent } from '../features/tracker/autocomplete.js';
@@ -192,11 +192,14 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
     }
 
     if (interaction.isAutocomplete()) {
-      if (interaction.commandName === salesCardCommand) {
-        await autocompleteSalesCard(interaction);
-      } else if (interaction.options.getFocused(true).name === 'event') {
+      if (interaction.options.getFocused(true).name === 'event') {
         await autocompleteEvent(interaction);
       }
+      return;
+    }
+
+    if ((interaction.isStringSelectMenu() || interaction.isButton()) && isSalesCardComponent(interaction.customId)) {
+      await handleSalesCardComponent(interaction);
       return;
     }
 
@@ -248,13 +251,12 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
     }
 
     try {
-      // Sales cards have subcommands; other commands take a flat option.
-      const rawArgs = interaction.commandName === salesCardCommand
-        ? `${interaction.options.getSubcommand()} ${interaction.options.getString('event') ?? ''}`.trim()
-        : interaction.options.getString('text')
+      // Extract raw args from the first string option.
+      const rawArgs = interaction.options.getString('text')
         || interaction.options.getString('task')
         || interaction.options.getString('link')
         || interaction.options.getString('window')
+        || interaction.options.getString('mode')
         || interaction.options.getInteger('event')?.toString()
         || '';
 

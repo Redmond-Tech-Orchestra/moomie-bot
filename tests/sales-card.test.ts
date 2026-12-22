@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatSalesCard, isFinalSalesCard, salesCardDateIds, salesCardEventId, salesCardRunDay } from '../src/features/eventbrite/sales-card.js';
+import type { ActiveEvent } from '../src/features/eventbrite/live.js';
+import { formatSalesCard, isFinalSalesCard, proposeSalesDates, rankSalesDates, salesCardEventId, salesCardRunDay } from '../src/features/eventbrite/sales-card.js';
 
 test('daily sales cards catch up on startup and run at 8 Pacific across DST', () => {
   const before = new Date('2027-04-03T14:59:00Z');
@@ -20,21 +21,35 @@ test('extract a numeric ID from explicit Eventbrite links only', () => {
   assert.equal(salesCardEventId('spring concert'), undefined);
 });
 
-test('an explicit child links just that date; a series links its eligible dates', () => {
-  const events = [
-    { id: '98', series_id: '99', status: 'completed' },
-    { id: '111', series_id: '110', status: 'live' },
-    { id: '112', series_id: '110', status: 'draft' },
-    { id: '113', series_id: '110', status: 'started' },
-    { id: '114', series_id: '110', status: 'completed' },
-    { id: '115', series_id: '110', status: 'canceled' },
-    { id: '120', series_id: null, status: 'draft' },
-  ];
-  assert.deepEqual(salesCardDateIds('112', events), ['112']);
-  assert.deepEqual(salesCardDateIds('110', events), ['111', '112', '113', '114']);
-  assert.deepEqual(salesCardDateIds('120', events), ['120']);
-  assert.deepEqual(salesCardDateIds('99', events), []);
-  assert.deepEqual(salesCardDateIds('121', events), []);
+const event = (overrides: Partial<ActiveEvent>): ActiveEvent => ({
+  id: '1', name: 'Origins of Modern Music', start_utc: '2026-11-02T00:00:00Z', start_local: null,
+  end_utc: '2026-11-02T02:00:00Z', timezone: null, series_id: null, status: 'completed', url: '', ...overrides,
+});
+const origins = {
+  id: 'nov-2026', title: 'Origins of Modern Music', date: '2026-11-01T16:00:00-08:00',
+  dateDisplay: ['November 1, 2026 · 4:00 PM'],
+};
+
+test('Origins proposes the historical concert rather than the same-time draft test event', () => {
+  const real = event({ id: '1997795395808', status: 'ended' });
+  const testDraft = event({ id: '1999144576243', name: 'Reserved Seating, Test', status: 'draft' });
+  assert.deepEqual(rankSalesDates(origins, [testDraft, real]).map(({ event }) => event.id), [real.id, testDraft.id]);
+  assert.deepEqual(proposeSalesDates(origins, [testDraft, real]), { candidates: [real], ambiguous: false });
+  const duplicate = { ...real, id: '99', status: 'live' };
+  const close = proposeSalesDates(origins, [testDraft, real, duplicate]);
+  assert.equal(close.ambiguous, true);
+  assert.deepEqual(close.candidates, [duplicate, real]);
+});
+
+test('a fuzzy title match can propose multiple dates in the same series', () => {
+  const shakespeare = {
+    id: 'shakespeare', title: "All the World's a Song", date: '2026-07-16T19:00:00-07:00',
+    dateDisplay: ['July 16, 2026 · 7:00 PM', 'July 18, 2026 · 4:00 PM'],
+  };
+  const name = "All the World's a Song: Orchestral Themes Inspired by Shakespeare";
+  const first = event({ id: '2', name, series_id: '20', start_utc: '2026-07-17T02:00:00Z' });
+  const second = event({ id: '3', name, series_id: '20', start_utc: '2026-07-18T23:00:00Z' });
+  assert.deepEqual(proposeSalesDates(shakespeare, [first, second]), { candidates: [first, second], ambiguous: false });
 });
 
 test('finalization waits for the last local show date and Eventbrite end', () => {
