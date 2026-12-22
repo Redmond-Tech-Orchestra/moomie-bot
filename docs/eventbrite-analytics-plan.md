@@ -11,6 +11,18 @@ Temporary planning notes for making Moomie able to reproduce the kind of Eventbr
 - Let Discord conversations continue naturally across thread/reply context.
 - Encode RTO-specific analysis preferences into prompts/playbooks so Moomie starts from the right frame.
 
+## Discord sales cards
+
+Sales cards are opt-in. A member runs `/sales-card mode:on` in the orchestra
+concert channel. Moomie matches tracked dates to a website concert and looks
+for live sales dates in `EVENTBRITE_ORG_ID`. If nothing matches, the command
+replies privately with the reason. A concert can be listed on the website
+before its Eventbrite event is published. In that case, publish the event in
+the configured organization and try again.
+
+The scheduled job edits enabled cards only. `/sales-card mode:off` stops
+updates without removing the pin. A deleted card must be enabled again.
+
 ## Trust Boundary
 
 The Eventbrite analysis system should replicate the successful parts of our manual investigation, but not the dangerous parts.

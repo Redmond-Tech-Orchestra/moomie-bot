@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
   ChannelType, DiscordAPIError, MessageFlags, RESTJSONErrorCodes, type Client, type Message, type MessageMentionOptions,
 } from '../../adapters/index.js';
-import { DISCORD_GUILD_ID, EVENTBRITE_DATA_DIR } from '../../config.js';
+import { DISCORD_GUILD_ID, EVENTBRITE_DATA_DIR, EVENTBRITE_ORG_ID, TRACKER_SWIMLANE_DATE } from '../../config.js';
 import { getDb, registerMigration } from '../../db.js';
 import { createLogger } from '../../logger.js';
 import { localDate, matchTrackerEvent, parseShows } from '../org-knowledge/concerts.js';
@@ -12,7 +13,7 @@ import { runPython } from '../sandbox/python-runner.js';
 import { getAllEvents } from '../tracker/store.js';
 import { getLiveSalesForEvent, listActiveEvents } from './live.js';
 import { eventbriteKernelPrelude } from './python-kernels.js';
-import { formatSalesCard, isFinalSalesCard, matchSalesConcert, salesCardRunDay } from './sales-card.js';
+import { formatSalesCard, isFinalSalesCard, liveSalesByConcert, salesCardRunDay } from './sales-card.js';
 import { snapshotEvent } from './snapshot.js';
 
 const log = createLogger('DailySalesCards');
@@ -37,6 +38,10 @@ registerMigration((db) => {
       completed_on TEXT NOT NULL
     );
   `);
+  const columns = db.prepare('PRAGMA table_info(concert_sales_cards)').all() as { name: string }[];
+  if (!columns.some(({ name }) => name === 'enabled')) {
+    db.exec('ALTER TABLE concert_sales_cards ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0');
+  }
 });
 
 interface Card {
@@ -49,18 +54,31 @@ interface Card {
   updated_on: string | null;
   finalized: number;
   pin_warned: number;
+  enabled: number;
 }
 
 function save(card: Card): void {
   getDb().prepare(`
     INSERT INTO concert_sales_cards
-      (concert_id, title, last_show, event_ids, channel_id, message_id, updated_on, finalized, pin_warned)
-    VALUES (@concert_id, @title, @last_show, @event_ids, @channel_id, @message_id, @updated_on, @finalized, @pin_warned)
+      (concert_id, title, last_show, event_ids, channel_id, message_id, updated_on, finalized, pin_warned, enabled)
+    VALUES (@concert_id, @title, @last_show, @event_ids, @channel_id, @message_id, @updated_on, @finalized, @pin_warned, @enabled)
     ON CONFLICT(concert_id) DO UPDATE SET
       title = excluded.title, last_show = excluded.last_show, event_ids = excluded.event_ids,
       channel_id = excluded.channel_id, message_id = excluded.message_id, updated_on = excluded.updated_on,
-      finalized = excluded.finalized, pin_warned = excluded.pin_warned
+      finalized = excluded.finalized, pin_warned = excluded.pin_warned, enabled = excluded.enabled
   `).run(card);
+}
+
+function getCard(concertId: string): Card | undefined {
+  return getDb().prepare('SELECT * FROM concert_sales_cards WHERE concert_id = ?').get(concertId) as Card | undefined;
+}
+
+// Serialize changes so an in-flight edit or enable cannot undo a later opt-out.
+let pendingCardChange = Promise.resolve();
+function changeCard<T>(fn: () => Promise<T>): Promise<T> {
+  const result = pendingCardChange.then(fn);
+  pendingCardChange = result.then(() => undefined, () => undefined);
+  return result;
 }
 
 const count = z.number().int().nonnegative();
@@ -75,11 +93,22 @@ const metricsSchema = z.object({
   })),
 });
 
-async function updateCard(client: Client, card: Card, eventIds: string[], now: Date, day: string): Promise<void> {
-  const channel = await client.channels.fetch(card.channel_id);
-  if (channel?.type !== ChannelType.GuildText || channel.guildId !== DISCORD_GUILD_ID) {
-    throw new Error(`Not an orchestra performance text channel: ${card.channel_id}`);
+async function updateCard(
+  client: Client, card: Card, eventIds: string[], now: Date, day: string, canPost: boolean,
+): Promise<'updated' | 'unpinned' | 'missing' | 'no-sales'> {
+  const channel = await getConcertChannel(client, card.channel_id);
+  if (!channel) throw new Error(`Not an orchestra performance text channel: ${card.channel_id}`);
+
+  let message: Message | undefined;
+  if (card.message_id) {
+    try {
+      message = await channel.messages.fetch({ message: card.message_id, force: true });
+      if (message.author.id !== client.user?.id) throw new Error(`Sales card ${message.id} is not owned by this bot`);
+    } catch (err) {
+      if (!(err instanceof DiscordAPIError && err.code === RESTJSONErrorCodes.UnknownMessage)) throw err;
+    }
   }
+  if (!message && !canPost) return 'missing';
 
   const sales = [];
   for (const id of eventIds) {
@@ -90,7 +119,7 @@ async function updateCard(client: Client, card: Card, eventIds: string[], now: D
   }
   if (!sales.length) {
     log.warn(`No eligible Eventbrite dates remain for ${card.concert_id}`);
-    return;
+    return 'no-sales';
   }
   sales.sort((a, b) => a.event.start_utc.localeCompare(b.event.start_utc));
   const ids = sales.map(({ event }) => event.id);
@@ -129,11 +158,8 @@ async function updateCard(client: Client, card: Card, eventIds: string[], now: D
     files: [{ name: chart, attachment: image.data }],
     allowedMentions,
   };
-  let message: Message | undefined;
-  if (card.message_id) {
+  if (message) {
     try {
-      message = await channel.messages.fetch({ message: card.message_id, force: true });
-      if (message.author.id !== client.user?.id) throw new Error(`Sales card ${message.id} is not owned by this bot`);
       message = await message.edit({ ...payload, attachments: [] });
     } catch (err) {
       if (!(err instanceof DiscordAPIError && err.code === RESTJSONErrorCodes.UnknownMessage)) throw err;
@@ -141,14 +167,18 @@ async function updateCard(client: Client, card: Card, eventIds: string[], now: D
     }
   }
   if (!message) {
+    if (!canPost) return 'missing';
+    const nonce = createHash('sha256').update(`${card.channel_id}:${card.concert_id}:${card.message_id ?? ''}`).digest('hex').slice(0, 25);
     message = await channel.send({
-      ...payload, flags: MessageFlags.SuppressNotifications, nonce: ids[0], enforceNonce: true,
+      ...payload, flags: MessageFlags.SuppressNotifications, nonce, enforceNonce: true,
     });
     card.message_id = message.id;
   }
   card.event_ids = JSON.stringify(ids);
   save(card);
-  if (!message.pinned) {
+  if (message.pinned) {
+    card.pin_warned = 0;
+  } else {
     try {
       await message.pin();
       card.pin_warned = 0;
@@ -161,56 +191,108 @@ async function updateCard(client: Client, card: Card, eventIds: string[], now: D
   card.updated_on = day;
   card.finalized = Number(final);
   save(card);
+  return card.pin_warned ? 'unpinned' : 'updated';
+}
+
+async function getConcertChannel(client: Client, channelId: string) {
+  const channel = await client.channels.fetch(channelId);
+  return channel?.type === ChannelType.GuildText && channel.guildId === DISCORD_GUILD_ID ? channel : undefined;
+}
+
+export function setSalesCard(client: Client, channelId: string, enabled: boolean): Promise<string> {
+  return changeCard(async () => {
+    if (!await getConcertChannel(client, channelId)) return 'Run this command in an orchestra concert text channel.';
+    if (!enabled) {
+      const result = getDb().prepare('UPDATE concert_sales_cards SET enabled = 0 WHERE channel_id = ? AND enabled = 1')
+        .run(channelId);
+      return result.changes
+        ? 'Daily ticket sales updates are off. The existing card has been left in place.'
+        : 'No ticket sales card is enabled in this channel.';
+    }
+    const trackers = getAllEvents().filter((event) => event.channel_id === channelId && event.date !== TRACKER_SWIMLANE_DATE);
+    if (!trackers.length) return 'No tracked concert event was found for this channel.';
+    const { concerts } = await loadConcertContent();
+    if (!concerts.length) log.warn('No website concerts available for sales card matching');
+    const now = new Date();
+    const matches = concerts.flatMap((concert) => {
+      const dates = parseShows(concert).map((show) => show.date);
+      const lastShow = dates.at(-1);
+      return lastShow && matchTrackerEvent(trackers, dates) ? [{ concert, lastShow }] : [];
+    });
+    if (!matches.length) return 'No website concert matches the tracked event dates for this channel.';
+    if (!process.env.EVENTBRITE_PRIVATE_TOKEN) return 'Eventbrite is not configured for this bot.';
+    const active = await listActiveEvents();
+    const byConcert = liveSalesByConcert(active, concerts, now);
+    const liveMatches = matches.filter(({ concert }) => byConcert.has(concert.id));
+    if (!liveMatches.length) {
+      log.info(`No live Eventbrite match in channel ${channelId}: organization ${EVENTBRITE_ORG_ID} returned ${active.length} live events; website candidates: ${matches.map(({ concert }) => concert.id).join(', ')}`);
+      return 'No live Eventbrite event matches this concert. Publish the event in the configured Eventbrite organization before enabling a card.';
+    }
+    if (liveMatches.length > 1) return 'More than one live concert matches this channel. Check the tracked event dates.';
+    const { concert, lastShow } = liveMatches[0];
+    const existing = getCard(concert.id);
+    const channelCard = getDb().prepare('SELECT concert_id FROM concert_sales_cards WHERE channel_id = ? AND enabled = 1 AND finalized = 0').get(channelId) as
+      { concert_id: string } | undefined;
+    if (channelCard && channelCard.concert_id !== concert.id) {
+      return 'A different concert already has a sales card enabled here. Turn that card off before enabling this one.';
+    }
+    if (existing?.enabled && existing.channel_id !== channelId) return 'This concert already has a sales card enabled in another channel.';
+    const sameChannel = existing?.channel_id === channelId ? existing : undefined;
+    const card: Card = {
+      concert_id: concert.id, title: concert.title, last_show: lastShow,
+      channel_id: channelId, event_ids: sameChannel?.event_ids ?? '[]', message_id: sameChannel?.message_id ?? null,
+      updated_on: null, finalized: 0, pin_warned: sameChannel?.pin_warned ?? 0, enabled: 1,
+    };
+    const result = await updateCard(client, card, mergedIds(card, byConcert.get(concert.id)), now, localDate(now), true);
+    if (result === 'no-sales') return 'No eligible Eventbrite dates remain for this concert.';
+    if (result === 'missing') throw new Error(`Could not find or post the sales card for ${concert.id}`);
+    return result === 'unpinned'
+      ? 'Daily ticket sales updates are on, but I need the Pin Messages permission to pin the card.'
+      : 'Daily ticket sales updates are on and the card is pinned.';
+  });
+}
+
+function mergedIds(card: Card, liveIds?: string[]): string[] {
+  const savedIds = z.array(z.string()).parse(JSON.parse(card.event_ids));
+  return [...new Set([...savedIds, ...(liveIds ?? [])])];
 }
 
 async function updateCards(client: Client, now: Date, day: string): Promise<void> {
-  const [active, { concerts }] = await Promise.all([listActiveEvents(), loadConcertContent()]);
-  if (!concerts.length) throw new Error('No website concerts available for sales card matching');
-  const trackers = getAllEvents();
-  const cards = new Map((getDb().prepare('SELECT * FROM concert_sales_cards').all() as Card[])
-    .map((card) => [card.concert_id, card]));
-  const activeByConcert = new Map<string, Set<string>>();
-  for (const event of active) {
-    if (Date.parse(event.end_utc) <= now.getTime()) continue;
-    const concert = matchSalesConcert(event, concerts);
-    if (!concert) continue;
-    const ids = activeByConcert.get(concert.id) ?? new Set<string>();
-    ids.add(event.id);
-    activeByConcert.set(concert.id, ids);
-  }
-  for (const concert of concerts) {
-    const existing = cards.get(concert.id);
-    if (existing?.finalized || (!existing && !activeByConcert.has(concert.id))) continue;
-    const dates = parseShows(concert).map((show) => show.date);
-    const lastShow = dates.at(-1);
-    if (!lastShow) continue;
-    if (existing) {
-      existing.title = concert.title;
-      existing.last_show = lastShow;
-      continue;
-    }
-    const tracker = matchTrackerEvent(trackers, dates);
-    if (!tracker?.channel_id) {
-      log.warn(`No matching performance channel for ${concert.id}; no sales card posted`);
-      continue;
-    }
-    cards.set(concert.id, {
-      concert_id: concert.id, title: concert.title, last_show: lastShow,
-      channel_id: tracker.channel_id, event_ids: '[]', message_id: null,
-      updated_on: null, finalized: 0, pin_warned: 0,
-    });
-  }
+  const cards = getDb().prepare('SELECT concert_id FROM concert_sales_cards WHERE enabled = 1 AND finalized = 0 AND (updated_on IS NULL OR updated_on != ?)').all(day) as
+    { concert_id: string }[];
   let failed = false;
-  for (const card of cards.values()) {
-    if (card.finalized || card.updated_on === day) continue;
-    try {
-      const savedIds = z.array(z.string()).parse(JSON.parse(card.event_ids));
-      const ids = [...new Set([...savedIds, ...(activeByConcert.get(card.concert_id) ?? [])])];
-      await updateCard(client, card, ids, now, day);
-    } catch (err) {
-      failed = true;
-      log.error(`Sales card update failed for ${card.concert_id}:`, err);
+  if (cards.length) {
+    const [active, { concerts }] = await Promise.all([listActiveEvents(), loadConcertContent()]);
+    if (!concerts.length) throw new Error('No website concerts available for sales card matching');
+    const byConcert = liveSalesByConcert(active, concerts, now);
+    for (const { concert_id: id } of cards) {
+      try {
+        await changeCard(async () => {
+          const card = getCard(id);
+          if (!card?.enabled || card.finalized || card.updated_on === day) return;
+          const concert = concerts.find((entry) => entry.id === id);
+          const lastShow = concert && parseShows(concert).at(-1)?.date;
+          if (concert && lastShow) {
+            card.title = concert.title;
+            card.last_show = lastShow;
+          }
+          const result = card.message_id
+            ? await updateCard(client, card, mergedIds(card, byConcert.get(id)), now, day, false)
+            : 'missing';
+          if (result === 'missing') {
+            log.info(`Sales card for ${id} is missing; disabling updates until /sales-card is run again`);
+            card.enabled = 0;
+            card.message_id = null;
+            save(card);
+          }
+        });
+      } catch (err) {
+        failed = true;
+        log.error(`Sales card update failed for ${id}:`, err);
+      }
     }
+  } else {
+    log.info(`No enabled ticket sales cards are due on ${day}`);
   }
   if (!failed) {
     getDb().prepare(`

@@ -20,6 +20,21 @@ export function matchSalesConcert(event: EventDate, concerts: Concert[]): Concer
   return best && best.rank !== next?.rank ? best.concert : undefined;
 }
 
+export function liveSalesByConcert(
+  events: (EventDate & { end_utc: string; status: string })[], concerts: Concert[], now: Date,
+): Map<string, string[]> {
+  const byConcert = new Map<string, string[]>();
+  for (const event of events) {
+    if (event.status !== 'live' || !(Date.parse(event.end_utc) > now.getTime())) continue;
+    const concert = matchSalesConcert(event, concerts);
+    if (!concert) continue;
+    const ids = byConcert.get(concert.id) ?? [];
+    ids.push(event.id);
+    byConcert.set(concert.id, ids);
+  }
+  return byConcert;
+}
+
 export function salesCardRunDay(now: Date, catchUp: boolean, lastRun?: string | null): string | undefined {
   const day = localDate(now);
   if ((lastRun && lastRun >= day) || (!catchUp && now < zonedTime(day, 8, 0))) return undefined;

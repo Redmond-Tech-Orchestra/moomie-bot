@@ -3,6 +3,7 @@ import type { ChatInputCommandInteraction, ButtonInteraction, ModalSubmitInterac
 import {
   ActionRowBuilder,
   AttachmentBuilder,
+  MessageFlags,
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
@@ -112,9 +113,9 @@ function buildContext(interaction: ChatInputCommandInteraction, overrides?: { ta
     reply: async (text: string, components?: unknown[]) => {
       await interaction.reply({ content: text, components: (components ?? []) as never });
     },
-    deferReply: async () => {
+    deferReply: async (ephemeral = false) => {
+      await interaction.deferReply(ephemeral ? { flags: MessageFlags.Ephemeral } : undefined);
       deferred = true;
-      await interaction.deferReply();
     },
     editReply: async (text: string, components?: unknown[]) => {
       const payload = { content: text, components: (components ?? []) as never };
@@ -251,6 +252,7 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
         || interaction.options.getString('task')
         || interaction.options.getString('link')
         || interaction.options.getString('window')
+        || interaction.options.getString('mode')
         || interaction.options.getInteger('event')?.toString()
         || '';
 

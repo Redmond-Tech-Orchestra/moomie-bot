@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatSalesCard, isFinalSalesCard, matchSalesConcert, salesCardRunDay } from '../src/features/eventbrite/sales-card.js';
+import { formatSalesCard, isFinalSalesCard, liveSalesByConcert, matchSalesConcert, salesCardRunDay } from '../src/features/eventbrite/sales-card.js';
 
 test('daily sales cards catch up on startup and run at 8 Pacific across DST', () => {
   const before = new Date('2027-04-03T14:59:00Z');
@@ -27,6 +27,22 @@ test('finalization waits for the last local show date and Eventbrite end', () =>
   assert.equal(isFinalSalesCard('2027-04-04', ['2027-04-04T01:00:00Z'], now), false);
   assert.equal(isFinalSalesCard('2027-04-03', ['2027-04-04T16:00:00Z'], now), false);
   assert.equal(isFinalSalesCard('2027-04-03', ['2027-04-02T04:00:00Z', '2027-04-04T01:00:00Z'], now), true);
+});
+
+test('live sales matching groups both website show dates and excludes unavailable events', () => {
+  const concert = {
+    id: 'spring', title: 'Spring Concert', date: '2027-04-01T19:00:00-07:00',
+    dateDisplay: ['April 1, 2027 · 7:00 PM', 'April 3, 2027 · 4:00 PM'],
+  };
+  const first = { id: '111', series_id: '110', name: 'Spring concert tickets', start_utc: '2027-04-02T02:00:00Z',
+    end_utc: '2027-04-02T04:00:00Z', status: 'live' };
+  const second = { ...first, id: '112', start_utc: '2027-04-03T23:00:00Z', end_utc: '2027-04-04T01:00:00Z' };
+  const expired = { ...first, id: '113', end_utc: '2027-04-02T03:00:00Z' };
+  const now = new Date('2027-04-02T03:30:00Z');
+  assert.deepEqual([...liveSalesByConcert([
+    first, second, expired, { ...second, id: '114', status: 'draft' }, { ...second, id: '115', end_utc: '' },
+  ], [concert], now)], [['spring', ['111', '112']]]);
+  assert.equal(liveSalesByConcert([], [concert], now).size, 0);
 });
 
 test('format a sales card with real tiers, projections, and a quiet pace note', () => {
