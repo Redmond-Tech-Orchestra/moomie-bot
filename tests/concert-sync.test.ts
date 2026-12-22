@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   diffConcerts,
-  matchEventsToShows,
   matchRoadmapIssue,
   matchTrackerEvent,
   parseShows,
@@ -84,17 +83,6 @@ test('matchRoadmapIssue prefers the managed marker, then a unique M/D mention', 
   assert.equal(matchRoadmapIssue(issues, 'rach-fest', ['2025-04-03']), undefined, 'year in the title must match');
   const marked = [...issues, { number: 12, title: 'Renamed', body: `<!-- moomie:concert-sync id=summer -->` }];
   assert.equal(matchRoadmapIssue(marked, 'summer', ['2027-04-01'])?.number, 12);
-});
-
-test('Discord events pair with shows by link, then old date, then new date', () => {
-  const shows = parseShows({ ...pathetique, dateDisplay: ['April 8, 2027 · 7:00 PM', 'April 10, 2027 · 4:00 PM'] });
-  const previous = parseShows(pathetique);
-  const events = [{ id: 'a', date: '2027-04-01' }, { id: 'b', date: '2027-04-03' }, { id: 'c', date: '2027-04-10' }];
-  assert.deepEqual(matchEventsToShows(events, shows, previous, []), ['a', 'b']);
-  assert.deepEqual(matchEventsToShows(events, shows, [], []), [undefined, 'c']);
-  assert.deepEqual(matchEventsToShows(events, shows, previous, ['c', null]), ['c', 'b']);
-  const withRehearsal = [...events, { id: 'r', date: '2027-04-01' }];
-  assert.deepEqual(matchEventsToShows(withRehearsal, shows, previous, []), [undefined, 'b'], 'two events on one date is ambiguous');
 });
 
 test('matchTrackerEvent picks the tightest live channel covering a show date', () => {

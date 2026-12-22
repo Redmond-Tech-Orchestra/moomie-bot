@@ -277,24 +277,29 @@ after the merge and, for each changed concert:
    org project `ROADMAP_PROJECT_NUMBER` (default `1`, "Concert Schedule") to
    the last show date. The issue is matched by a previous link or marker, else
    by a unique `M/D` mention of a show date (for example `4/1`).
-2. Updates the start time and location of the matching Discord scheduled event
-   for each show (matched by a previous link, else a unique event on the show's
-   old or new date).
-3. Posts, pins, and later edits a summary message in the concert's
+2. Posts, pins, and later edits a summary message in the concert's
    performance channel (the tracker event whose dates cover a show).
 
 It then comments a report on the merged PR. Concerts with `"status":
-"tentative"` skip the Roadmap and Discord event and only get the channel
-summary. Set `CONCERT_SYNC_ENABLED=false` to turn the sync off. Edits pushed
-straight to the website's `main` without a PR are not synced.
+"tentative"` skip the Roadmap and only get the channel summary. Discord
+scheduled events are not synced; the orchestra tracks concerts through the
+channel list instead. Set `CONCERT_SYNC_ENABLED=false` to turn the sync off.
+Edits pushed straight to the website's `main` without a PR are not synced.
+
+The website is the only source: edits made directly in the Roadmap are not
+read back. Moomie only rewrites the managed block between its
+`<!-- moomie:concert-sync -->` markers and the End Date field, so other issue
+text and project fields are left alone, but a manual date or venue change in
+the Roadmap is replaced the next time that concert changes on the website.
 
 Permissions an admin must grant (each step reports a clear failure otherwise):
 
 - GitHub App: **Organization projects: Read and write** for the End Date field
   (issues and contents write are already granted). Set
-  `ROADMAP_PROJECT_NUMBER=` (empty) to skip project updates instead.
-- Discord bot role: **Manage Events** (edit scheduled events) and **Pin
-  Messages** (or Manage Messages) in performance channels.
+  `ROADMAP_PROJECT_NUMBER=` (empty) to skip project updates instead. No project
+  webhook events are needed.
+- Discord bot role: **Pin Messages** (or Manage Messages) in performance
+  channels.
 
 ## Admin
 

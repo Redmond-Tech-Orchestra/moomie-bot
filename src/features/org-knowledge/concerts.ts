@@ -255,34 +255,6 @@ export function describeConcert(concert: Concert, venues: Venues, siteUrl: strin
   };
 }
 
-export interface ScheduledEventLike {
-  id: string;
-  /** Local (Pacific) date of the event's start. */
-  date: string;
-}
-
-/**
- * Pair each show with an existing Discord scheduled event: a previously linked
- * event first, then one on the show's old date (before this change), then one
- * on its new date. Each Discord event is used at most once.
- */
-export function matchEventsToShows(events: ScheduledEventLike[], shows: Show[], previousShows: Show[], linkedIds: (string | null | undefined)[]): (string | undefined)[] {
-  const used = new Set<string>();
-  // Date matches must be unambiguous: a rehearsal on concert day shouldn't get edited.
-  const take = (pred: (e: ScheduledEventLike) => boolean) => {
-    const hits = events.filter((e) => !used.has(e.id) && pred(e));
-    if (hits.length !== 1) return undefined;
-    used.add(hits[0].id);
-    return hits[0].id;
-  };
-  return shows.map((show, i) => {
-    const linked = linkedIds[i];
-    return (linked ? take((e) => e.id === linked) : undefined)
-      ?? (previousShows[i] ? take((e) => e.date === previousShows[i].date) : undefined)
-      ?? take((e) => e.date === show.date);
-  });
-}
-
 export interface TrackerEventLike {
   id: number;
   date: string | null;

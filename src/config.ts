@@ -63,7 +63,7 @@ export const MEMORY_ADMIN_ROLE = process.env.MEMORY_ADMIN_ROLE || WEB_APPROVER_R
 
 // Concert knowledge sync. The website's src/content/concerts.json (+ venues.json)
 // is the source of truth; merged website PRs touching it fan out to the Roadmap
-// issue + project, the Discord scheduled event, and a pinned channel summary.
+// issue + project and a pinned channel summary.
 export const CONCERT_SYNC_ENABLED = process.env.CONCERT_SYNC_ENABLED !== 'false';
 export const ROADMAP_REPO = process.env.ROADMAP_REPO || 'Roadmap';
 // Org Projects (v2) number for "Concert Schedule". Empty disables project field

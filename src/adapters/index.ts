@@ -16,8 +16,6 @@ export {
   ActionRowBuilder,
   ChannelType,
   ComponentType,
-  GuildScheduledEventEntityType,
-  GuildScheduledEventStatus,
   MessageFlags,
   StringSelectMenuBuilder,
 } from 'discord.js';
@@ -29,7 +27,6 @@ export type {
   Client,
   Guild,
   GuildMember,
-  GuildScheduledEvent,
   Message,
   StringSelectMenuComponent,
   StringSelectMenuInteraction,
