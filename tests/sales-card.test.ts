@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatSalesCard, isFinalSalesCard, matchSalesConcert, salesCardRunDay } from '../src/features/eventbrite/sales-card.js';
+import type { ActiveEvent } from '../src/features/eventbrite/live.js';
+import { formatSalesCard, isFinalSalesCard, proposeSalesDates, rankSalesDates, salesCardEventId, salesCardRunDay } from '../src/features/eventbrite/sales-card.js';
 
 test('daily sales cards catch up on startup and run at 8 Pacific across DST', () => {
   const before = new Date('2027-04-03T14:59:00Z');
@@ -11,15 +12,44 @@ test('daily sales cards catch up on startup and run at 8 Pacific across DST', ()
   assert.equal(salesCardRunDay(new Date('2027-01-03T16:00:00Z'), false), '2027-01-03');
 });
 
-test('match dates in Pacific time and reject ambiguous show times', () => {
-  const concert = { id: 'spring', title: 'Spring Concert', date: '2027-04-01', dateDisplay: ['April 1, 2027 7:00 PM', 'April 3, 2027 4:00 PM'] };
-  const event = { id: '111', series_id: '110', name: 'Spring concert tickets', start_utc: '2027-04-02T02:00:00Z' };
-  assert.equal(matchSalesConcert(event, [concert]), concert);
-  const other = { ...concert, id: 'other', title: 'Another Concert' };
-  assert.equal(matchSalesConcert(event, [concert, other]), undefined);
-  const linked = { ...concert, ticketsUrl: 'https://www.eventbrite.com/e/spring-tickets-110' };
-  assert.equal(matchSalesConcert(event, [other, linked]), linked);
-  assert.equal(matchSalesConcert({ ...event, start_utc: '2027-04-02T03:00:00Z' }, [concert]), undefined);
+test('extract a numeric ID from explicit Eventbrite links only', () => {
+  assert.equal(salesCardEventId(' 110 '), '110');
+  assert.equal(salesCardEventId('https://www.eventbrite.com/e/spring-2027-tickets-110?aff=website'), '110');
+  assert.equal(salesCardEventId('https://eventbrite.com/e/110/'), '110');
+  assert.equal(salesCardEventId('https://www.eventbrite.com/myevent?eid=110'), '110');
+  assert.equal(salesCardEventId('https://eventbrite.com.example.org/e/spring-tickets-110'), undefined);
+  assert.equal(salesCardEventId('spring concert'), undefined);
+});
+
+const event = (overrides: Partial<ActiveEvent>): ActiveEvent => ({
+  id: '1', name: 'Origins of Modern Music', start_utc: '2026-11-02T00:00:00Z', start_local: null,
+  end_utc: '2026-11-02T02:00:00Z', timezone: null, series_id: null, status: 'completed', url: '', ...overrides,
+});
+const origins = {
+  id: 'nov-2026', title: 'Origins of Modern Music', date: '2026-11-01T16:00:00-08:00',
+  dateDisplay: ['November 1, 2026 · 4:00 PM'],
+};
+
+test('Origins proposes the historical concert rather than the same-time draft test event', () => {
+  const real = event({ id: '1997795395808', status: 'ended' });
+  const testDraft = event({ id: '1999144576243', name: 'Reserved Seating, Test', status: 'draft' });
+  assert.deepEqual(rankSalesDates(origins, [testDraft, real]).map(({ event }) => event.id), [real.id, testDraft.id]);
+  assert.deepEqual(proposeSalesDates(origins, [testDraft, real]), { candidates: [real], ambiguous: false });
+  const duplicate = { ...real, id: '99', status: 'live' };
+  const close = proposeSalesDates(origins, [testDraft, real, duplicate]);
+  assert.equal(close.ambiguous, true);
+  assert.deepEqual(close.candidates, [duplicate, real]);
+});
+
+test('a fuzzy title match can propose multiple dates in the same series', () => {
+  const shakespeare = {
+    id: 'shakespeare', title: "All the World's a Song", date: '2026-07-16T19:00:00-07:00',
+    dateDisplay: ['July 16, 2026 · 7:00 PM', 'July 18, 2026 · 4:00 PM'],
+  };
+  const name = "All the World's a Song: Orchestral Themes Inspired by Shakespeare";
+  const first = event({ id: '2', name, series_id: '20', start_utc: '2026-07-17T02:00:00Z' });
+  const second = event({ id: '3', name, series_id: '20', start_utc: '2026-07-18T23:00:00Z' });
+  assert.deepEqual(proposeSalesDates(shakespeare, [first, second]), { candidates: [first, second], ambiguous: false });
 });
 
 test('finalization waits for the last local show date and Eventbrite end', () => {
@@ -27,6 +57,15 @@ test('finalization waits for the last local show date and Eventbrite end', () =>
   assert.equal(isFinalSalesCard('2027-04-04', ['2027-04-04T01:00:00Z'], now), false);
   assert.equal(isFinalSalesCard('2027-04-03', ['2027-04-04T16:00:00Z'], now), false);
   assert.equal(isFinalSalesCard('2027-04-03', ['2027-04-02T04:00:00Z', '2027-04-04T01:00:00Z'], now), true);
+});
+
+test('a draft without scheduled dates shows availability instead of zero sales', () => {
+  const { description } = formatSalesCard({
+    title: 'Draft Concert', final: false, asOf: '2027-04-03T15:00:00Z', lastDay: 0, lastWeek: 0, priorWeek: 0,
+    dates: [], unavailableDates: [{ start: '', status: 'draft' }],
+  });
+  assert.match(description, /^Not on sale yet\./);
+  assert.doesNotMatch(description, /registrations|Projected final/);
 });
 
 test('format a sales card with real tiers, projections, and a quiet pace note', () => {

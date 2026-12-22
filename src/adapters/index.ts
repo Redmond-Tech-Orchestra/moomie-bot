@@ -14,6 +14,8 @@ export type { ChannelMessages } from './discord-messages.js';
 export { client } from './discord.js';
 export {
   ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   ChannelType,
   ComponentType,
   DiscordAPIError,
@@ -25,6 +27,7 @@ export type {
   APIMessageComponentEmoji,
   APISelectMenuOption,
   AutocompleteInteraction,
+  ButtonInteraction,
   CategoryChannel,
   Client,
   Guild,

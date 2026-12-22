@@ -3,12 +3,14 @@ import type { ChatInputCommandInteraction, ButtonInteraction, ModalSubmitInterac
 import {
   ActionRowBuilder,
   AttachmentBuilder,
+  MessageFlags,
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
 } from 'discord.js';
 import { loadCommands } from '../commands/slash-commands.js';
 import { handlers } from '../commands/command-registry.js';
+import { handleSalesCardComponent, isSalesCardComponent } from '../features/eventbrite/handle-sales-card.js';
 import { initScheduler } from '../features/remind/scheduler.js';
 import { syncEvents, registerChannelWatcher } from '../features/tracker/event-watcher.js';
 import { autocompleteEvent } from '../features/tracker/autocomplete.js';
@@ -112,9 +114,9 @@ function buildContext(interaction: ChatInputCommandInteraction, overrides?: { ta
     reply: async (text: string, components?: unknown[]) => {
       await interaction.reply({ content: text, components: (components ?? []) as never });
     },
-    deferReply: async () => {
+    deferReply: async (ephemeral = false) => {
+      await interaction.deferReply(ephemeral ? { flags: MessageFlags.Ephemeral } : undefined);
       deferred = true;
-      await interaction.deferReply();
     },
     editReply: async (text: string, components?: unknown[]) => {
       const payload = { content: text, components: (components ?? []) as never };
@@ -189,12 +191,15 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
       return;
     }
 
-    // Handle autocomplete for the 'event' option
     if (interaction.isAutocomplete()) {
-      const focused = interaction.options.getFocused(true);
-      if (focused.name === 'event') {
+      if (interaction.options.getFocused(true).name === 'event') {
         await autocompleteEvent(interaction);
       }
+      return;
+    }
+
+    if ((interaction.isStringSelectMenu() || interaction.isButton()) && isSalesCardComponent(interaction.customId)) {
+      await handleSalesCardComponent(interaction);
       return;
     }
 
@@ -246,11 +251,12 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
     }
 
     try {
-      // Extract raw args from the first string option
+      // Extract raw args from the first string option.
       const rawArgs = interaction.options.getString('text')
         || interaction.options.getString('task')
         || interaction.options.getString('link')
         || interaction.options.getString('window')
+        || interaction.options.getString('mode')
         || interaction.options.getInteger('event')?.toString()
         || '';
 

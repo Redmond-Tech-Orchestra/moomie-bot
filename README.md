@@ -305,16 +305,21 @@ Permissions an admin must grant (each step reports a clear failure otherwise):
 
 ### Daily ticket sales cards
 
-With `EVENTBRITE_PRIVATE_TOKEN` configured, Moomie keeps a separate **Ticket
-sales** pin in each matched concert's orchestra Discord channel. It refreshes
-around 8:00 a.m. Pacific, or catches up at startup if that day's run is missing.
+Run `/sales-card` in the orchestra Discord concert channel. Moomie privately
+suggests dates from Eventbrite and the local archive. If the match is unclear,
+choose the concert or dates from the menu. Select **Confirm** to post and pin
+the card without a notification or mentions. Only confirmed dates on enabled
+cards refresh around 8:00 a.m. Pacific, or at startup if that day's run is missing.
 The card shows sold and capacity by tier, gross, 1-day and 7-day registrations,
 the `/sales-report` projection, and a 30-day sales chart. A slowdown is noted
 on the card only. The last update after the concert is marked final.
 
-Moomie posts only to create or replace a missing card. All other updates edit
-the same message without mentions, reminders, or DMs. If the bot lacks **Pin
-Messages**, it logs the issue and keeps updating the unpinned card.
+Draft dates show **Not on sale yet** until published. An already-ended concert
+gets a one-time final snapshot. `/sales-card mode:off` stops updates and
+leaves the pin in place. Scheduled
+updates only edit the existing message. If the card is deleted, run
+`/sales-card` and confirm the dates again. If Moomie lacks **Pin Messages**,
+it tells you and keeps updating the unpinned card.
 
 ## Admin
 

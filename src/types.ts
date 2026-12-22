@@ -29,7 +29,7 @@ export interface CommandContext {
   // Permissions
   hasRole?: (roleNameOrId: string) => boolean;
   reply: (text: string, components?: unknown[]) => Promise<void>;
-  deferReply: () => Promise<void>;
+  deferReply: (ephemeral?: boolean) => Promise<void>;
   editReply: (text: string, components?: unknown[]) => Promise<void>;
   /**
    * Send an additional message after the initial reply (used for chunked
