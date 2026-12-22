@@ -269,7 +269,6 @@ export function defaultCacheRoots(homeDir = os.homedir()): string[] {
     path.join(homeDir, '.cache', 'ms-playwright'),
     path.join(homeDir, '.codex', 'tmp'),
     path.join(homeDir, '.codex', 'plugins', 'cache'),
-    path.join(homeDir, '.gemini', 'tmp'),
   ];
 }
 

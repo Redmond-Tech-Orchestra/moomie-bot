@@ -41,9 +41,9 @@ WORKDIR /app
 # application files enter the image with their final owner, avoiding a copy-up
 # of the full dependency tree in a later recursive chown layer.
 RUN mkdir -p /app/data /app/uploads /app/workspace \
-  /home/node/.cache /home/node/.npm /home/node/.codex /home/node/.gemini \
+  /home/node/.cache /home/node/.npm /home/node/.codex \
  && chown node:node /app /app/data /app/uploads /app/workspace \
-  /home/node/.cache /home/node/.npm /home/node/.codex /home/node/.gemini
+  /home/node/.cache /home/node/.npm /home/node/.codex
 
 COPY --chown=node:node package.json package-lock.json* ./
 
@@ -54,7 +54,6 @@ RUN npm ci --omit=dev
 COPY --chown=node:node --from=builder /app/dist ./dist
 COPY --chown=node:node --from=builder /app/src/prompts ./dist/prompts
 COPY --chown=node:node --from=builder /app/scripts/coding-process.py ./scripts/
-COPY --chown=node:node policies/ ./policies/
 
 ENV NODE_ENV=production
 ENV DB_PATH=/app/data/moomie.db

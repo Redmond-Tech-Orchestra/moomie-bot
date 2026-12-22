@@ -1,48 +1,25 @@
 /**
- * Provider-agnostic LLM access via the Vercel AI SDK.
+ * LLM access via the Vercel AI SDK's OpenAI provider.
  *
- * Selects a concrete model based on LLM_PROVIDER (config) and the logical role
- * (chat/extract/dedup). Each provider authenticates with a plain API key from
- * env — no OAuth/login flows:
- *   - gemini → GEMINI_API_KEY
- *   - openai → OPENAI_API_KEY
+ * Selects a concrete model for the logical role (chat/extract/dedup) from
+ * config. Authenticates with OPENAI_API_KEY; no OAuth/login flows.
  */
-import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { generateObject, generateText, type LanguageModel } from 'ai';
 import type { z } from 'zod';
-import { LLM_PROVIDER, modelFor, type LlmRole } from './config.js';
+import { modelFor, type LlmRole } from './config.js';
 
-// Custom provider instances so we read the bot's existing env var names. The
-// default @ai-sdk/google provider reads GOOGLE_GENERATIVE_AI_API_KEY; we map it
-// to GEMINI_API_KEY to keep one key name across the codebase.
-const googleProvider = createGoogleGenerativeAI({
-  apiKey: process.env.GEMINI_API_KEY,
-});
 const openaiProvider = createOpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
-/** True when the API key for the selected provider is present in env. */
+/** True when OPENAI_API_KEY is present in env. */
 export function hasLlmKey(): boolean {
-  switch (LLM_PROVIDER) {
-    case 'openai':
-      return !!process.env.OPENAI_API_KEY;
-    case 'gemini':
-      return !!process.env.GEMINI_API_KEY;
-    default:
-      return false;
-  }
+  return !!process.env.OPENAI_API_KEY;
 }
 
 export function getModel(role: LlmRole): LanguageModel {
-  const name = modelFor(role);
-  switch (LLM_PROVIDER) {
-    case 'openai':
-      return openaiProvider(name);
-    case 'gemini':
-      return googleProvider(name);
-  }
+  return openaiProvider(modelFor(role));
 }
 
 export interface LlmTextResult {

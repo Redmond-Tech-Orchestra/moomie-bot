@@ -54,8 +54,7 @@ export const MUSIC_ADMIN_ROLE = process.env.MUSIC_ADMIN_ROLE || 'Librarian';
 // Can be a role name or a snowflake ID.
 export const WEB_APPROVER_ROLE = process.env.WEB_APPROVER_ROLE || 'moomie:web-approvers';
 
-// Coding agent
-export const CODING_AGENT = process.env.CODING_AGENT || 'codex';
+// Coding agent (Codex CLI is the only one)
 export const AGENT_WORKSPACE = process.env.AGENT_WORKSPACE || './workspace';
 
 function positiveNumber(value: string | undefined, fallback: number): number {
@@ -75,34 +74,21 @@ export const TOOL_CACHE_RETENTION_DAYS = positiveNumber(process.env.TOOL_CACHE_R
 export const EVENTBRITE_ORG_ID = process.env.EVENTBRITE_ORG_ID || '2020393260733';
 export const EVENTBRITE_DATA_DIR = process.env.EVENTBRITE_DATA_DIR || './data/eventbrite';
 
-// LLM provider and role → model mapping. Deliberately not overridable via env:
-// the models that run in production are the ones committed here. Roles: chat
+// Role → OpenAI model mapping. Deliberately not overridable via env: the
+// models that run in production are the ones committed here. Roles: chat
 // (fast, tool use), extract (nuanced; also Eventbrite analysis), dedup (small
-// judgment calls). Each provider needs its own API key in env
-// (OPENAI_API_KEY / GEMINI_API_KEY).
-export type LlmProvider = 'openai' | 'gemini';
-export const LLM_PROVIDER: LlmProvider = 'openai';
-
+// judgment calls). Authenticates with OPENAI_API_KEY.
 export type LlmRole = 'chat' | 'extract' | 'dedup';
 
-const MODELS: Record<LlmProvider, Record<LlmRole, string>> = {
-  gemini: {
-    chat: 'gemini-flash-latest',
-    extract: 'gemini-pro-latest',
-    dedup: 'gemini-flash-latest',
-  },
-  openai: {
-    chat: 'gpt-6.1-terra',
-    extract: 'gpt-6.2-sol',
-    dedup: 'gpt-6.1-terra',
-  },
+const MODELS: Record<LlmRole, string> = {
+  chat: 'gpt-6.1-terra',
+  extract: 'gpt-6.2-sol',
+  dedup: 'gpt-6.1-terra',
 };
 
 export function modelFor(role: LlmRole): string {
-  return MODELS[LLM_PROVIDER][role];
+  return MODELS[role];
 }
 
-// Coding-agent models, also fixed in git. Gemini CLI's "pro" alias resolves to
-// its current Pro model.
+// Coding-agent (Codex CLI) model, also fixed in git.
 export const CODEX_MODEL = 'gpt-6.2-sol';
-export const GEMINI_CLI_MODEL = 'pro';

@@ -19,11 +19,11 @@ backups, deploy flows, request diagrams), see the
 
 ## Automatic Features
 
-**Conversation Watcher** — Monitors all text channels. After 2 hours of silence, extracts action items, detects completions, and nudges stalled discussions via the configured LLM (provider and models fixed in `src/config.ts`: OpenAI by default, Gemini optional). Tracks items immediately and posts a short note with their IDs, in a thread on the source message that mentions the owner when it can. People correct it by replying in plain language. Includes insert-time dedup; the note names the existing item a duplicate matched.
+**Conversation Watcher** — Monitors all text channels. After 2 hours of silence, extracts action items, detects completions, and nudges stalled discussions via the configured LLM (OpenAI; models fixed in `src/config.ts`). Tracks items immediately and posts a short note with their IDs, in a thread on the source message that mentions the owner when it can. People correct it by replying in plain language. Includes insert-time dedup; the note names the existing item a duplicate matched.
 
 **Event Watcher** — Auto-detects new channels in the "Performances" category, parses event names/dates, and tracks each performance channel as its own board swimlane. Categories listed in `TRACKER_SWIMLANE_CATEGORY_IDS` are tracked as aggregate ongoing swimlanes; by default these are Logistics, Marketing, Technology, and Librarians. `TRACKER_IGNORED_CHANNEL_IDS` excludes channels such as moomie-thinking and bots from category-lane attribution. Archives events when channels move to "Archived."
 
-**Website Agent** — When `/website` is used, the full pipeline runs: issue creation → coding agent (`CODING_AGENT`: Codex by default, Gemini optional) → branch + PR → user notification.
+**Website Agent** — When `/website` is used, the full pipeline runs: issue creation → coding agent (Codex CLI) → branch + PR → user notification.
 
 ## Architecture
 
@@ -62,7 +62,7 @@ GitHub webhook fires → bot verifies org membership
     ↓
 Job runner: clone repo → create branch → copy attachments → spawn coding agent
     ↓
-The agent makes changes (sandboxed by policies/agent-sandbox.toml)
+The agent makes changes inside the hardened container (see Security)
     ↓
 Git commit + push → open PR (references issue with "Fixes #N")
     ↓
@@ -74,8 +74,7 @@ Bot pings user back on the SAME platform they initiated from
 - Node.js 22+
 - A Discord Application with bot token
 - A GitHub App (recommended) or fine-grained PAT
-- A coding-agent CLI (bundled as a dependency): Codex (`@openai/codex`, default) or
-  Gemini (`@google/gemini-cli`); select via `CODING_AGENT`
+- The Codex coding-agent CLI (`@openai/codex`, bundled as a dependency)
 - Optional: Docker for containerized deployment
 
 ## Local Development
@@ -140,7 +139,7 @@ to be set in `.env` if you want to override them for local dev.
 
 `/app/data` and `/app/uploads` are persistent named volumes and are never
 examined or deleted by storage maintenance. `/app/workspace`, npm cache,
-Playwright browsers, and allowlisted Codex/Gemini temporary caches are
+Playwright browsers, and allowlisted Codex temporary caches are
 rebuildable container storage. Maintenance runs before repository warmup and
 every six hours; failures are logged and do not stop the bot.
 
@@ -270,15 +269,15 @@ that may already have been pushed before retrying.
 - Attachments cleaned up after every job (success or failure)
 - `GET /status` to check queue health and any workspace pause
 
-The Linux coding runner uses Python 3 to supervise Git, npm and both agent
-CLIs. The container includes it. Outside Linux, a cancellation without
+The Linux coding runner uses Python 3 to supervise Git, npm and the Codex
+CLI. The container includes it. Outside Linux, a cancellation without
 process-tree confirmation pauses the queue rather than risking checkout reuse.
 
 ## Security
 
 - **Webhook signatures** — HMAC-SHA256 timing-safe verification
 - **Org membership gate** — Only org members can trigger the AI agent
-- **Agent sandbox** — `policies/agent-sandbox.toml` blocks destructive commands, network access, env/secret file reads
+- **Agent containment** — In production the Codex CLI runs with `CODEX_SANDBOX=danger-full-access` inside the bot container, which runs as non-root with all capabilities dropped and `no-new-privileges`; the container is the boundary. Outside Docker, Codex's own `workspace-write` sandbox applies by default
 - **No shell injection** — Git and agent commands are launched with argument arrays, without a shell
 - **Adapter isolation** — ESLint prevents features from bypassing platform abstractions
 
