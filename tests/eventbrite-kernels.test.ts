@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { eventbriteKernelPrelude } from '../src/features/eventbrite/python-kernels.js';
+import { EVENTBRITE_CALCULATION_PY, eventbriteKernelPrelude } from '../src/features/eventbrite/python-kernels.js';
 
 function findPython(): string | null {
   for (const cmd of [process.env.PYTHON, 'python3', 'python'].filter(Boolean) as string[]) {
@@ -33,7 +33,7 @@ function attendee(id: string, classId: string, className: string, created: strin
     status: active ? 'Attending' : 'Not Attending',
     refunded: !active,
     cancelled: false,
-    checked_in: false,
+    checked_in: opts.checkedIn === true,
     profile: { email: (opts.email as string) ?? `${id}@example.test` },
     costs: { base_price: { major_value: price }, gross: { major_value: gross } },
   };
@@ -106,12 +106,13 @@ function julySeriesFixture(thuSnapshot = SNAPSHOT): string {
   return root;
 }
 
-function runKernels(dataDir: string, body: string, now = SNAPSHOT): Json {
+function runKernels(dataDir: string, body: string, now = SNAPSHOT, env?: Record<string, string>): Json {
   const script = `${eventbriteKernelPrelude()}\nimport json\nfrom eventbrite_kernels import *\n${body}`;
   const result = spawnSync(PYTHON!, ['-'], {
+    cwd: dataDir,
     input: script,
     encoding: 'utf8',
-    env: { ...process.env, EVENTBRITE_DATA_DIR: dataDir, EVENTBRITE_NOW: now },
+    env: { ...process.env, EVENTBRITE_DATA_DIR: dataDir, EVENTBRITE_NOW: now, ...env },
   });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout) as Json;
@@ -223,8 +224,106 @@ test('a date whose snapshot stopped updating does not freeze the rest of the run
   const buckets = live.buckets as Record<string, Json>;
   assert.equal(buckets['Sat Jul 18 paid'].current, 3, "Saturday's Jun 22 sales are not cut off at Thursday's snapshot");
   assert.equal(buckets['Thu Jul 16 free'].current, 5, 'Thursday still stops at its own snapshot');
+  assert.equal(buckets['Thu Jul 16 free'].tminus, 27.1, 'Thursday is compared at its own snapshot lead time');
 
   const later = runKernels(root, 'print(json.dumps({"projection": sales_projection("901", comparables=["700"]), "overview": series_overview("901")}, default=str))', '2026-08-01T00:00:00Z');
   assert.equal((later.projection as Json).ended, true, 'the run ends by the clock even though no snapshot was taken after it');
   assert.deepEqual(((later.overview as Json).dates as Json[]).map((d) => d.ended), [true, true]);
+});
+
+function calculate(root: string, input: Json): Json {
+  return runKernels(root, EVENTBRITE_CALCULATION_PY, SNAPSHOT, { EVENTBRITE_CALCULATION: JSON.stringify(input) });
+}
+
+test('attendance and oversell use pooled scans from settled dates and round up to a total ticket target', { skip: !PYTHON && 'python3 not available' }, (t) => {
+  const root = julySeriesFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const classes = [
+    { id: 'ga', name: 'GA', free: true },
+    { id: 'premium', name: 'Premium', free: false },
+    { id: 'ada', name: 'ADA Seating', free: true },
+    { id: 'ada-paid', name: 'ADA Seating', free: false },
+    { id: 'donation', name: 'Donation', donation: true },
+    { id: 'reserved', name: 'Reserved', free: true },
+  ];
+  const early = '2026-03-05T18:00:00Z';
+  const row = (id: string, ticket: string, opts?: Json) =>
+    attendee(id, ticket, classes.find((c) => c.id === ticket)!.name, early, opts);
+  const settled = [
+    row('a', 'ga', { checkedIn: true }), row('b', 'ga'),
+    row('c', 'ga', { active: false, checkedIn: true }),
+    row('d', 'premium', { checkedIn: true }), // $0 comp stays in paid.
+    row('e', 'ada', { checkedIn: true }), row('f', 'donation'), row('g', 'reserved'), row('j', 'ada-paid'),
+  ];
+  for (const [id, day, rows, frozen] of [
+    ['701', '04', settled, true],
+    ['702', '05', [row('h', 'ga')], true],
+    ['703', '06', [row('i', 'ga', { checkedIn: true })], false],
+  ] as const) {
+    writeEvent(root, id, { utc: `2026-04-${day}T23:00:00Z`, local: `2026-04-${day}T16:00:00` },
+      `2026-04-${day}T23:59:00Z`, classes, rows, 0, SNAPSHOT, { name: 'Past Concert', seriesId: '799', frozen });
+  }
+  const rates = calculate(root, { calculation: 'attendance_rates', concerts: ['701', '702'] });
+  const tiers = rates.tiers as Record<string, Json>;
+  assert.deepEqual(tiers.ga, { checked_in: 1, registered: 3, no_shows: 2, checkin_pct: 33.33, no_show_pct: 66.67 });
+  assert.equal(tiers.free.registered, 4, 'free rate includes ADA; GA rate does not');
+  assert.equal(tiers.premium.checkin_pct, 100, 'paid comp is counted with its paid tier');
+  assert.deepEqual((rates.excluded_unsettled_or_cancelled as Json[]).map((d) => d.event_id), ['703']);
+
+  const target = calculate(root, { calculation: 'oversell', seat_capacity: 482, target_fill_pct: 85, tier: 'ga' });
+  assert.equal(target.target_seats, 410);
+  assert.equal(target.tickets_to_sell, 1230, 'use the unrounded 1/3 rate, not the displayed 33.33%');
+  assert.equal(target.expected_checkins, 410);
+  assert.deepEqual((target.dates as Json[]).map((d) => d.event_id), ['701', '702']);
+  const noHistory = calculate(root, { calculation: 'oversell', seat_capacity: 482, target_fill_pct: 85, tier: 'ga', concerts: ['901'] });
+  assert.equal(noHistory.tickets_to_sell, null);
+  assert.match(String(noHistory.unavailable), /No historical registrations/);
+  const noScans = calculate(root, { calculation: 'oversell', seat_capacity: 482, target_fill_pct: 85, tier: 'ada_paid' });
+  assert.equal(noScans.tickets_to_sell, null);
+  assert.match(String(noScans.unavailable), /0%; no finite ticket target/);
+});
+
+test('ticket-class projections use matching historical tiers without pooling paid classes', { skip: !PYTHON && 'python3 not available' }, async (t) => {
+  const root = julySeriesFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const tc = (id: string, name: string, price: string, cap: number, hidden = false) => ({
+    id, name, free: false, cost: { major_value: price, currency: 'USD' }, quantity_total: cap, hidden,
+  });
+  const sale = (id: string, ticket: Json, date: string) =>
+    attendee(id, String(ticket.id), String(ticket.name), `${date}T18:00:00Z`);
+  const premium = tc('8', 'Premium', '25.00', 3);
+  const lite = tc('9', 'Premium Lite', '15.00', 20);
+  const noMatch = tc('10', 'Premium', '30.00', 20);
+  writeEvent(root, '902', { utc: '2026-07-18T23:00:00Z', local: '2026-07-18T16:00:00' }, '2026-07-19T01:00:00Z', [
+    premium, lite, noMatch, tc('11', 'Hidden Premium', '25.00', 1, true),
+  ], [
+    sale('a', premium, '2026-06-10'), sale('b', premium, '2026-06-10'),
+    sale('c', lite, '2026-06-10'), sale('d', noMatch, '2026-06-10'),
+  ], 0, SNAPSHOT);
+  const prevPremium = tc('800', 'Premium', '25.00', 20);
+  const prevLite = tc('801', 'Premium Lite', '15.00', 20);
+  writeEvent(root, '800', { utc: '2026-04-04T23:00:00Z', local: '2026-04-04T16:00:00' }, '2026-04-05T01:00:00Z', [
+    prevPremium, prevLite,
+  ], [
+    sale('a', prevPremium, '2026-03-01'), sale('b', prevPremium, '2026-04-01'),
+    sale('c', prevLite, '2026-03-01'), sale('d', prevLite, '2026-03-01'),
+  ], 0, SNAPSHOT, { name: 'Comparable', seriesId: '', frozen: true });
+
+  const projection = calculate(root, { calculation: 'projection', concert: '902', comparables: ['800'], by_ticket_class: true });
+  const buckets = projection.buckets as Record<string, Json>;
+  assert.deepEqual(Object.keys(buckets), ['Thu Jul 16 11', 'Sat Jul 18 8', 'Sat Jul 18 9', 'Sat Jul 18 10']);
+  assert.deepEqual([buckets['Sat Jul 18 8'].current, buckets['Sat Jul 18 8'].mid, buckets['Sat Jul 18 8'].uncapped_mid], [2, 3, 4]);
+  assert.deepEqual([buckets['Sat Jul 18 9'].current, buckets['Sat Jul 18 9'].mid], [1, 1]);
+  assert.equal(buckets['Sat Jul 18 10'].price, 30);
+  assert.equal(buckets['Sat Jul 18 10'].mid, undefined, 'same name at another price is not a comparable');
+  const pace = calculate(root, { calculation: 'sales_pace', concerts: ['902'], bucket: 'paid', days: 30 });
+  assert.deepEqual((pace.concerts as Json[]).map((date) => date.current), [0, 4]);
+
+  const matplotlib = spawnSync(PYTHON!, ['-c', 'import matplotlib']).status === 0;
+  await t.test('renders those same projections as a PNG', { skip: !matplotlib && 'matplotlib not available' }, () => {
+    const graph = calculate(root, { calculation: 'projection', concert: '902', comparables: ['800'], by_ticket_class: true, chart: true });
+    const chart = fs.readFileSync(path.join(root, String(graph.file)));
+    assert.equal(chart.subarray(1, 4).toString('ascii'), 'PNG');
+    assert.deepEqual(graph.projection, projection);
+  });
 });

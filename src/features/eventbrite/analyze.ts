@@ -469,7 +469,9 @@ A user has asked a question that requires analysis over the archive on disk. You
 1. **run_python_code(code, reason?)** — runs Python in a sandbox. \`os.environ['EVENTBRITE_DATA_DIR']\` is set to:
    \`${dataDirAbs}\`
    You see only stdout/stderr/exit_code back. No network. pandas/numpy preinstalled.
-  A trusted helper module is preloaded: \`eventbrite_kernels\`. Prefer importing it for recurring calculations.
+  A trusted helper module is preloaded: \`eventbrite_kernels\`. Use the fixed kernels for recurring calculations.
+  If a broader analysis includes a projection, sales pace comparison, check-in rate or oversell target,
+  call the corresponding kernel and report its result. Do not reimplement or estimate these calculations.
 
 2. **finalize(answer, summary?)** — submit your final natural-language answer.
 
@@ -490,8 +492,7 @@ Default analysis behavior for active/upcoming events:
 - Treat paid-ticket curves as more backloaded than free-ticket curves; paid shortfalls around 4 weeks out are softer warnings than free-ticket shortfalls.
 - A live event's current count is **not** its final count. \`registration_curve\` returns \`final: None\`
   and \`future: True\` marks until the event ends; never read a curve that stops at the snapshot as
-  "flattened". Project from recent pace (\`registrations_by_period\`) times the time remaining, and
-  check the projection is consistent with that pace before answering. Also check \`sales_end\` and
+  "flattened". Use the fixed projection kernel, not a velocity extrapolation. Also check \`sales_end\` and
   remaining capacity on each tier, since a sold-out or closed tier stops growing for that reason.
 - Active-status counts use each ticket's current status, so historical counts at a past cutoff
   exclude tickets that were later cancelled.
@@ -505,10 +506,12 @@ projections show each date of a multi-date run separately, measured from that da
   \`chart_sales_pace(concerts, buckets=("all", "paid"), days=60)\`, e.g.
   \`chart_sales_pace(["origins", "shakespeare", "symphonic fantasia", "tchaik"])\`. Quote \`at_reference\` and
   \`velocity_7d_at_reference\` from its \`panels\`.
-- **Projection / "will we hit the target" / "when will it sell out"** → \`chart_sales_projection(spec)\`.
+- **Projection / "will we hit the target" / "when will it sell out"** → \`sales_projection(spec)\` or \`chart_sales_projection(spec)\`.
   Fixed ramp-percentage method: comparables default to the 3 most recent ended concerts with 500+ tickets
   (\`default_comparables\`), free and paid projected separately, band = min..max across comparables, capped at
-  capacity. Never invent a different projection method; if the user wants other comparables, pass \`comparables=\`.
+  capacity. For named tiers, pass \`by_ticket_class=True\`. If the user wants other comparables, pass \`comparables=\`.
+- **Historical attendance and seat targets** → \`attendance_rates(concerts=None)\` and
+  \`oversell_recommendation(seat_capacity, target_fill_pct, tier, concerts=None)\`.
 - **Daily sales / sales per day by ticket type** → \`chart_daily_sales(spec, days=30)\`.
 - **Sources / affiliate links / referral codes / "where are sales coming from"** → \`chart_sources(spec)\`
   (top 10 codes by bucket, plus last 7 days vs the 7 before).
