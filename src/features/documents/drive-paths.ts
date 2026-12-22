@@ -14,13 +14,10 @@ export interface DriveItem {
   parentReference?: { path?: string; id?: string };
   folder?: { childCount?: number };
   file?: { mimeType?: string };
-<<<<<<< HEAD
   /** Present only on the library's root item (delta responses). */
   root?: object;
   /** Present on removed items in delta responses. */
   deleted?: object;
-=======
->>>>>>> origin/main
 }
 
 export interface ItemSummary {
@@ -123,7 +120,6 @@ export function summarizeItem(item: DriveItem): ItemSummary {
   return summary;
 }
 
-<<<<<<< HEAD
 /**
  * Turn a flat drive delta listing into summaries with library-relative paths.
  * Paths are rebuilt from parent IDs, since `parentReference.path` in delta
@@ -172,8 +168,6 @@ export function isWithinFolder(path: string, folder: string): boolean {
   return p.startsWith(`${f}/`);
 }
 
-=======
->>>>>>> origin/main
 /** Folders first, then files, each alphabetically (case-insensitive). */
 export function sortItems<T extends { type: 'folder' | 'file'; name: string }>(items: T[]): T[] {
   return [...items].sort((a, b) => {
