@@ -6,7 +6,7 @@ import {
 import { DISCORD_GUILD_ID } from '../../config.js';
 import { createLogger } from '../../logger.js';
 import type { CommandContext } from '../../types.js';
-import type { Concert } from '../org-knowledge/concerts.js';
+import { parseShows, type Concert } from '../org-knowledge/concerts.js';
 import { getConcertChannel, setSalesCard } from './daily-sales-cards.js';
 import type { ActiveEvent } from './live.js';
 import { proposeSalesDates } from './sales-card.js';
@@ -22,7 +22,7 @@ export const description = 'Review Eventbrite dates and enable the ticket sales 
 interface Prompt {
   owner: string;
   channel: string;
-  concerts: Concert[];
+  concerts: { concert: Concert; date?: string }[];
   events: ActiveEvent[];
   concert?: Concert;
   candidates: ActiveEvent[];
@@ -62,8 +62,8 @@ function promptView(key: string, prompt: Prompt) {
     content = 'I could not identify the concert for this channel. Choose a website concert to see suggested Eventbrite dates.';
     components.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(new StringSelectMenuBuilder()
       .setCustomId(`${prefix}${key}:concert`).setPlaceholder('Choose a concert').addOptions(
-        prompt.concerts.map((concert) => ({
-          label: concert.title.slice(0, 100), value: concert.id, description: concert.date.slice(0, 10),
+        prompt.concerts.map(({ concert, date }) => ({
+          label: concert.title.slice(0, 100), value: concert.id, description: date,
         })),
       )));
   } else if (!prompt.candidates.length) {
@@ -116,7 +116,7 @@ export async function handleSalesCardComponent(interaction: ButtonInteraction | 
       return;
     }
     if (interaction.isStringSelectMenu() && action === 'concert') {
-      const concert = prompt.concerts.find(({ id }) => id === interaction.values[0]);
+      const concert = prompt.concerts.find(({ concert }) => concert.id === interaction.values[0])?.concert;
       if (!concert || prompt.concert) return;
       selectConcert(prompt, concert);
       if (!prompt.candidates.length) pending.delete(key);
@@ -170,7 +170,8 @@ export async function execute(ctx: CommandContext, args: string): Promise<void> 
     const concert = resolveSalesConcert(ctx.channelId, channel.name, concerts);
     const prompt: Prompt = {
       owner: ctx.userId, channel: ctx.channelId, events, candidates: [], selected: [], ambiguous: false,
-      concerts: [...concerts].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 25),
+      concerts: concerts.map((concert) => ({ concert, date: parseShows(concert)[0]?.date }))
+        .sort((a, b) => (b.date ?? '').localeCompare(a.date ?? '')).slice(0, 25),
     };
     if (concert) selectConcert(prompt, concert);
     const key = randomUUID();
