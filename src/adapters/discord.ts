@@ -10,7 +10,6 @@ import {
 } from 'discord.js';
 import { loadCommands } from '../commands/slash-commands.js';
 import { handlers } from '../commands/command-registry.js';
-import { handleSalesCardComponent, isSalesCardComponent } from '../features/eventbrite/handle-sales-card.js';
 import { initScheduler } from '../features/remind/scheduler.js';
 import { syncEvents, registerChannelWatcher } from '../features/tracker/event-watcher.js';
 import { autocompleteEvent } from '../features/tracker/autocomplete.js';
@@ -191,15 +190,12 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
       return;
     }
 
+    // Handle autocomplete for the 'event' option
     if (interaction.isAutocomplete()) {
-      if (interaction.options.getFocused(true).name === 'event') {
+      const focused = interaction.options.getFocused(true);
+      if (focused.name === 'event') {
         await autocompleteEvent(interaction);
       }
-      return;
-    }
-
-    if ((interaction.isStringSelectMenu() || interaction.isButton()) && isSalesCardComponent(interaction.customId)) {
-      await handleSalesCardComponent(interaction);
       return;
     }
 
@@ -251,7 +247,7 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
     }
 
     try {
-      // Extract raw args from the first string option.
+      // Extract raw args from the first string option
       const rawArgs = interaction.options.getString('text')
         || interaction.options.getString('task')
         || interaction.options.getString('link')

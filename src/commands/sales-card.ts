@@ -6,5 +6,6 @@ export const data = new SlashCommandBuilder()
   .setContexts(InteractionContextType.Guild)
   .addStringOption((option) => option
     .setName('mode')
-    .setDescription('Leave blank to review dates, or choose off to stop updates')
-    .addChoices({ name: 'off', value: 'off' }));
+    .setDescription('Enable or disable the ticket sales card')
+    .setRequired(true)
+    .addChoices({ name: 'on', value: 'on' }, { name: 'off', value: 'off' }));

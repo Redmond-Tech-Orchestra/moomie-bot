@@ -1,70 +1,69 @@
-import { localDate, parseShows, zonedTime, type Concert } from '../org-knowledge/concerts.js';
-import type { ActiveEvent } from './live.js';
+import {
+  localDate, matchTrackerEvent, parseShows, zonedTime, type Concert, type TrackerEventLike,
+} from '../org-knowledge/concerts.js';
 
-export function salesCardEventId(input: string): string | undefined {
-  const value = input.trim();
-  if (/^\d+$/.test(value)) return value;
-  const url = URL.parse(value);
-  if (!url || !['https:', 'http:'].includes(url.protocol)
-    || !/^(?:www\.)?eventbrite\.(?:com|ca|co\.uk|com\.au|de|fr|ie|it|es|nl)$/.test(url.hostname)) return undefined;
-  const queryId = url.searchParams.get('eid');
-  return /\/e\/(?:[^/]+-)?(\d+)\/?$/.exec(url.pathname)?.[1]
-    ?? (queryId && /^\d+$/.test(queryId) ? queryId : undefined);
+type EventDate = { id: string; series_id: string | null; name: string; start_utc: string };
+type SalesEvent = EventDate & { end_utc: string; status: string };
+
+export type SalesCardTarget =
+  | { concert: Concert; lastShow: string; eventIds: string[] }
+  | { reason: 'no-tracker' | 'no-concert' | 'no-live-event' | 'ambiguous'; candidates: Concert[] };
+
+/** Decide which website concert and live Eventbrite dates a channel's card covers. */
+export function resolveSalesCard(
+  channelTrackers: TrackerEventLike[], concerts: Concert[], events: SalesEvent[], now: Date,
+): SalesCardTarget {
+  if (!channelTrackers.length) return { reason: 'no-tracker', candidates: [] };
+  const candidates = concerts.flatMap((concert) => {
+    const dates = parseShows(concert).map((show) => show.date);
+    const lastShow = dates.at(-1);
+    return lastShow && matchTrackerEvent(channelTrackers, dates) ? [{ concert, lastShow }] : [];
+  });
+  if (!candidates.length) return { reason: 'no-concert', candidates: [] };
+  const byConcert = liveSalesByConcert(events, concerts, now);
+  const live = candidates.filter(({ concert }) => byConcert.has(concert.id));
+  const matched = candidates.map(({ concert }) => concert);
+  if (!live.length) return { reason: 'no-live-event', candidates: matched };
+  if (live.length > 1) return { reason: 'ambiguous', candidates: matched };
+  const [{ concert, lastShow }] = live;
+  return { concert, lastShow, eventIds: byConcert.get(concert.id)! };
 }
 
-export function salesTitleScore(left: string, right: string): number {
-  const normalize = (value: string) => value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
-    .replace(/[’']/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-  const a = normalize(left);
-  const b = normalize(right);
-  if (!a || !b) return 0;
-  if (a === b) return 60;
-  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
-  const words = new Set(short.split(' '));
-  if (words.size >= 2 && long.startsWith(`${short} `)) return 48;
-  const other = new Set(long.split(' '));
-  return words.size >= 3 && [...words].filter((word) => other.has(word)).length / Math.max(words.size, other.size) >= 0.75 ? 40 : 0;
+/** Eventbrite event ID from a ticket link such as /e/name-tickets-123, /e/123, or ?eid=123. */
+export function eventbriteTicketId(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  return /\/e\/(?:[^/?#]*-)?(\d+)(?:[/?#]|$)/.exec(url)?.[1] ?? /[?&]eid=(\d+)(?:&|#|$)/.exec(url)?.[1];
 }
 
-export function salesMatch(event: ActiveEvent, concert: Concert) {
-  const start = Date.parse(event.start_utc);
-  const day = Number.isFinite(start) ? localDate(new Date(start)) : undefined;
-  const shows = parseShows(concert).filter((show) => show.date === day);
-  const timed = shows.filter((show) => show.start).sort((a, b) =>
-    Math.abs(a.start!.getTime() - start) - Math.abs(b.start!.getTime() - start));
-  const nearest = timed[0]?.start?.getTime();
-  const time = nearest === start ? 24 : nearest !== undefined && Math.abs(nearest - start) <= 30 * 60_000 ? 12 : 0;
-  const ticketId = concert.ticketsUrl && salesCardEventId(concert.ticketsUrl);
-  const ticket = ticketId && (ticketId === event.id || ticketId === event.series_id);
-  const title = salesTitleScore(event.name, concert.title);
-  const score = (ticket ? 120 : 0) + (shows.length ? 10 + time + title : !day ? title : 0);
-  return { score, slot: timed.length > 1 ? String(nearest) : day ?? event.series_id ?? event.id };
+export function matchSalesConcert(event: EventDate, concerts: Concert[]): Concert | undefined {
+  const start = new Date(event.start_utc);
+  if (!Number.isFinite(start.getTime())) return undefined;
+  const date = localDate(start);
+  const normalize = (name: string) => name.normalize('NFKC').trim().toLowerCase();
+  const matches = concerts.flatMap((concert) => {
+    const shows = parseShows(concert).filter((show) => show.date === date);
+    if (!shows.length) return [];
+    const ticketId = eventbriteTicketId(concert.ticketsUrl);
+    if (ticketId && (ticketId === event.id || ticketId === event.series_id)) return [{ concert, rank: 3 }];
+    if (normalize(concert.title) === normalize(event.name)) return [{ concert, rank: 2 }];
+    if (shows.some((show) => show.start?.getTime() === start.getTime())) return [{ concert, rank: 1 }];
+    return [];
+  }).sort((a, b) => b.rank - a.rank);
+  const [best, next] = matches;
+  return best && best.rank !== next?.rank ? best.concert : undefined;
 }
 
-export const SALES_AMBIGUITY_MARGIN = 10;
-export const SALES_AUTO_MIN = 34;
-
-export function rankSalesDates(concert: Concert, events: ActiveEvent[]) {
-  const preferred = (event: ActiveEvent) => Number(['live', 'draft', 'started'].includes(event.status));
-  const ranked = events.filter((event) => !events.some((other) => other.series_id === event.id && other.id !== event.id))
-    .map((event) => ({ event, ...salesMatch(event, concert) }));
-  const matchingSeries = new Set(ranked.filter(({ score }) => score >= SALES_AUTO_MIN)
-    .flatMap(({ event }) => event.series_id ? [event.series_id] : []));
-  return ranked.map((entry) => entry.score || !entry.event.series_id || !matchingSeries.has(entry.event.series_id)
-    ? entry : { ...entry, score: SALES_AUTO_MIN - SALES_AMBIGUITY_MARGIN })
-    .filter(({ score }) => score > 0)
-    .sort((a, b) => b.score - a.score || preferred(b.event) - preferred(a.event));
-}
-
-export function proposeSalesDates(concert: Concert, events: ActiveEvent[]) {
-  const ranked = rankSalesDates(concert, events);
-  const topBySlot = new Map<string, number>();
-  for (const { slot, score } of ranked) {
-    if (!topBySlot.has(slot)) topBySlot.set(slot, score);
+export function liveSalesByConcert(events: SalesEvent[], concerts: Concert[], now: Date): Map<string, string[]> {
+  const byConcert = new Map<string, string[]>();
+  for (const event of events) {
+    if (event.status !== 'live' || !(Date.parse(event.end_utc) > now.getTime())) continue;
+    const concert = matchSalesConcert(event, concerts);
+    if (!concert) continue;
+    const ids = byConcert.get(concert.id) ?? [];
+    ids.push(event.id);
+    byConcert.set(concert.id, ids);
   }
-  const candidates = ranked.filter(({ slot, score }) => topBySlot.get(slot)! - score <= SALES_AMBIGUITY_MARGIN);
-  const ambiguous = candidates.length > topBySlot.size || candidates.some(({ score }) => score < SALES_AUTO_MIN);
-  return { candidates: candidates.map(({ event }) => event), ambiguous };
+  return byConcert;
 }
 
 export function salesCardRunDay(now: Date, catchUp: boolean, lastRun?: string | null): string | undefined {
@@ -91,7 +90,6 @@ export function formatSalesCard(input: {
   lastDay: number;
   lastWeek: number;
   priorWeek: number;
-  unavailableDates?: Array<{ start: string; status: 'draft' | 'canceled' }>;
   dates: Array<{
     start: string;
     gross: string;
@@ -112,18 +110,13 @@ export function formatSalesCard(input: {
       return `${name}: ${n(tier.sold)} / ${tier.capacity === null ? 'unknown' : n(tier.capacity)}`;
     });
     const projected = date.projections.map((p) => `${p.bucket} ${n(p.mid)} (${n(p.low)} to ${n(p.high)})`);
-    const showDate = Number.isFinite(Date.parse(date.start)) ? dateLabel.format(new Date(date.start)) : 'Date unavailable';
     return [
-      `\n**${showDate}** | Gross: ${date.gross}`,
+      `\n**${dateLabel.format(new Date(date.start))}** | Gross: ${date.gross}`,
       ...tiers.map((tier) => `- ${tier}`),
       ...(input.final ? [] : [`Projected final: ${projected.join(', ') || 'not available'}`]),
     ];
   });
-  for (const date of input.unavailableDates ?? []) {
-    const label = Number.isFinite(Date.parse(date.start)) ? `**${dateLabel.format(new Date(date.start))}** | ` : '';
-    lines.push(`\n${label}${date.status === 'draft' ? 'Not on sale yet.' : 'Canceled.'}`);
-  }
-  let description = input.dates.length ? pace + note : '';
+  let description = pace + note;
   for (const line of lines) {
     if (description.length + line.length + updated.length + 36 > 4096) {
       description += '\nAdditional ticket details omitted.';
@@ -132,5 +125,5 @@ export function formatSalesCard(input: {
     description += `\n${line}`;
   }
   const heading = `Ticket sales${input.final ? ' (final)' : ''}: `;
-  return { title: `${heading}${input.title}`.slice(0, 256), description: description.trimStart() + updated };
+  return { title: `${heading}${input.title}`.slice(0, 256), description: description + updated };
 }
