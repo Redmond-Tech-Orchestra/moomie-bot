@@ -270,6 +270,9 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
       const { cleaned, targetUserId, targetChannelId } = parseMentions(rawArgs);
       const ctx = buildContext(interaction, { targetUserId, targetChannelId });
       if (attachments.length > 0) ctx.attachments = attachments;
+      if (interaction.commandName === 'feedback') {
+        ctx.selfPatchFeedback = interaction.options.getBoolean('self_patch') === true;
+      }
 
       await handler.execute(ctx, cleaned);
     } catch (err) {

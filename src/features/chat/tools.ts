@@ -257,7 +257,7 @@ export const toolDeclarations = [
   },
   {
     name: 'submit_feedback',
-    description: 'Submit feedback about something Moomie did wrong. Use this when a user says Moomie made a mistake, gave a wrong answer, misunderstood something, or needs to be corrected. Moomie will file a GitHub issue and attempt to self-patch. Include the message being corrected if the user is replying to one.',
+    description: 'File a GitHub issue without starting a coding task. Use only when the user explicitly asks to file a report, not for casual corrections, preferences, or requests to stop. Include the message being corrected if the user is replying to one.',
     parameters: {
       type: 'object',
       properties: {
@@ -1260,7 +1260,7 @@ async function submitFeedbackTool(args: Record<string, unknown>, ctx: ToolCallCo
     return JSON.stringify({
       success: true,
       issue_url: issueUrl,
-      message: `Feedback filed and self-investigation started. Issue: ${issueUrl}`,
+      message: `Feedback filed. No coding task was started. Issue: ${issueUrl}`,
     });
   } catch (err) {
     log.error('Feedback tool call failed:', err);

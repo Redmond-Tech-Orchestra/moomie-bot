@@ -10,7 +10,7 @@ import { createLogger } from '../../logger.js';
 const log = createLogger('Feedback');
 
 export const name = 'feedback';
-export const description = 'Report something Moomie got wrong — she will investigate and try to fix herself';
+export const description = 'Report something Moomie got wrong';
 
 interface FeedbackOptions {
   feedback: string;
@@ -24,15 +24,11 @@ interface FeedbackOptions {
   referencedMessage?: string;
   /** Pre-generated issue title (avoids redundant LLM call when caller already needed it for a thread name). */
   titleOverride?: string;
+  selfPatch?: boolean;
 }
 
 /**
- * Full feedback flow:
- * 1. Create a GitHub issue on the bot repo (user feedback only — no internal data)
- * 2. Queue a coding task that tells the agent to self-investigate via MCP
- * 3. Agent queries audit logs + DB state through the MCP endpoint
- * 4. Agent opens a PR to fix itself
- * 5. User gets notified via webhook → tracked issue → notifyUser
+ * File feedback on the bot repo. Only queue a self-patch when explicitly requested.
  */
 export async function executeFeedback(opts: FeedbackOptions): Promise<string> {
   // 1. Build a clean public issue body (no internal diagnostics)
@@ -60,20 +56,22 @@ export async function executeFeedback(opts: FeedbackOptions): Promise<string> {
     labels: ['feedback'],
   });
 
-  // Track issue for webhook notifications (scoped to bot repo)
-  trackIssue(issue.number, GITHUB_BOT_REPO, {
-    channelId: opts.channelId,
-    userId: opts.userId,
-    platform: opts.platform,
-    conversationRef: opts.conversationRef,
-  });
-
   log.audit({
     type: 'feedback',
     channel_id: opts.channelId,
     channel_name: opts.channelName,
     input_summary: opts.feedback.slice(0, 500),
     result: `Issue #${issue.number}: ${issue.html_url}`,
+  });
+
+  if (opts.selfPatch !== true) return issue.html_url;
+
+  // Track issue for webhook notifications (scoped to bot repo)
+  trackIssue(issue.number, GITHUB_BOT_REPO, {
+    channelId: opts.channelId,
+    userId: opts.userId,
+    platform: opts.platform,
+    conversationRef: opts.conversationRef,
   });
 
   // 3. Build the agent prompt — tells it to use MCP for self-investigation
@@ -165,7 +163,8 @@ export async function execute(ctx: CommandContext, args: string): Promise<void> 
     // small extra latency in exchange for a coherent "trail of work" in one
     // thread (issue → PR → revisions).
     const title = await generateIssueTitle(`Feedback: ${args}`);
-    const threadId = ctx.startThread
+    const selfPatch = ctx.selfPatchFeedback === true;
+    const threadId = selfPatch && ctx.startThread
       ? await ctx.startThread(`Feedback: ${title}`)
       : undefined;
 
@@ -178,7 +177,13 @@ export async function execute(ctx: CommandContext, args: string): Promise<void> 
       platform: ctx.platform,
       conversationRef: ctx.conversationRef,
       titleOverride: title,
+      selfPatch,
     });
+
+    if (!selfPatch) {
+      await ctx.editReply(`Feedback filed. No coding task was started.\nIssue: ${issueUrl}`);
+      return;
+    }
 
     const summary = threadId
       ? `Got it — investigating in the thread. 🐄\nIssue: ${issueUrl}`
