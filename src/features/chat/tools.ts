@@ -34,6 +34,8 @@ import { getLiveSales } from '../eventbrite/live.js';
 import { analyze as analyzeEventbrite } from '../eventbrite/analyze.js';
 import { calculateEventbrite, eventbriteCalculationSchema } from '../eventbrite/calculate.js';
 import { executeWebsiteUpdate } from '../website/handle-command.js';
+import { buildMemoryTools } from '../memory/tools.js';
+import { buildOrgKnowledgeTools } from '../org-knowledge/website-content.js';
 import { createLogger } from '../../logger.js';
 
 const log = createLogger('Chat');
@@ -469,7 +471,7 @@ export function buildChatTools(ctx: ToolCallContext): Record<string, Tool> {
       execute: async (args) => executeTool(decl.name, args, ctx),
     });
   }
-  return tools;
+  return { ...tools, ...buildMemoryTools(ctx), ...buildOrgKnowledgeTools() };
 }
 
 // ─── Tool Implementations ────────────────────────────────────────────────────

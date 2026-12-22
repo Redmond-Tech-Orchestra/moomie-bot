@@ -7,6 +7,7 @@ import * as events from '../features/tracker/handle-events.js';
 import * as board from '../features/tracker/handle-board.js';
 import * as feedback from '../features/feedback/handle-command.js';
 import * as salesReport from '../features/eventbrite/handle-sales-report.js';
+import * as memory from '../features/memory/handle-command.js';
 
 export const handlers: Map<string, CommandHandler> = new Map();
 
@@ -18,3 +19,4 @@ handlers.set(events.name, events);
 handlers.set(board.name, board);
 handlers.set(feedback.name, feedback);
 handlers.set(salesReport.name, salesReport);
+handlers.set(memory.name, memory);

@@ -16,6 +16,7 @@ backups, deploy flows, request diagrams), see the
 | `/website <task>` | Creates a GitHub issue, triggers AI agent to code changes, opens a PR |
 | `/remind <text>` | Natural language reminder — supports `@user`, `#channel`, relative/absolute times |
 | `/music [link]` | Get or set the shared sheet music folder link |
+| `/memory [forget <id> \| edit <id> <text>]` | View Moomie's shared notes; admins can forget or correct them |
 
 ## Automatic Features
 
@@ -252,6 +253,46 @@ return the checkout to the intended branch after recovery.
 The bot triggers on the `moomie-bot` label being added to an issue. Only org members can trigger the agent.
 
 To resolve a tracker item when a PR merges into the default branch of an organization repository, put `tracker item #123` in the PR title or body. Bare `#123` is a GitHub reference and does not resolve a tracker item. This only applies to signed merge webhooks received after deployment; it does not scan past PRs.
+
+## Memory and Concert Sync
+
+**Memory.** Moomie keeps a small shared scratchpad of org facts in SQLite
+(`memory_notes`), capped at 6 KB total and 600 bytes per note, and injected into
+every chat turn. Chat tools `remember` (with `replaces` to condense when full)
+and `forget` manage it. Notes that look like secrets (door codes, passwords,
+passcodes, PINs, tokens) are refused. Anyone can run `/memory` to view the
+notes; owners of the `MEMORY_ADMIN_ROLE` role (defaults to `WEB_APPROVER_ROLE`)
+can run `/memory forget <id>` or `/memory edit <id> <text>`.
+
+**Concert knowledge.** The website's `src/content/concerts.json` and
+`venues.json` are the source of truth for concert details. Chat reads them
+through the `get_concerts` tool. When a website PR that changes either file is
+merged (`pull_request` closed webhook), Moomie diffs the content before and
+after the merge and, for each changed concert:
+
+1. Writes a managed details block into the matching issue in the
+   `ROADMAP_REPO` repo (default `Roadmap`) and sets the issue's **End Date** in
+   org project `ROADMAP_PROJECT_NUMBER` (default `1`, "Concert Schedule") to
+   the last show date. The issue is matched by a previous link or marker, else
+   by a unique `M/D` mention of a show date (for example `4/1`).
+2. Updates the start time and location of the matching Discord scheduled event
+   for each show (matched by a previous link, else a unique event on the show's
+   old or new date).
+3. Posts, pins, and later edits a summary message in the concert's
+   performance channel (the tracker event whose dates cover a show).
+
+It then comments a report on the merged PR. Concerts with `"status":
+"tentative"` skip the Roadmap and Discord event and only get the channel
+summary. Set `CONCERT_SYNC_ENABLED=false` to turn the sync off. Edits pushed
+straight to the website's `main` without a PR are not synced.
+
+Permissions an admin must grant (each step reports a clear failure otherwise):
+
+- GitHub App: **Organization projects: Read and write** for the End Date field
+  (issues and contents write are already granted). Set
+  `ROADMAP_PROJECT_NUMBER=` (empty) to skip project updates instead.
+- Discord bot role: **Manage Events** (edit scheduled events) and **Pin
+  Messages** (or Manage Messages) in performance channels.
 
 ## Admin
 
