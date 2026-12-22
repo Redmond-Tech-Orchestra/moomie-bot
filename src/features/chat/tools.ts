@@ -18,19 +18,25 @@ import {
   confirmEvent,
   updateEvent,
   updateItemDescription,
+  updateItemLastMentioned,
   getOwnersForItemIds,
+  getStaleItems,
   setItemOwners,
   reassignItems,
   type TrackerItem,
   type TrackerEvent,
 } from '../tracker/store.js';
+import { findImportEventConflict, normalizeImportedOwners } from '../tracker/ingest-validation.js';
 import { addReminder, parseReminder } from '../remind/scheduler.js';
 import { executeFeedback } from '../feedback/handle-command.js';
 import { syncArchive } from '../eventbrite/sync.js';
 import { getLiveSales } from '../eventbrite/live.js';
 import { analyze as analyzeEventbrite } from '../eventbrite/analyze.js';
+import { calculateEventbrite, eventbriteCalculationSchema } from '../eventbrite/calculate.js';
 import { executeWebsiteUpdate } from '../website/handle-command.js';
 import { buildDocumentTools } from '../documents/chat-tools.js';
+import { buildMemoryTools } from '../memory/tools.js';
+import { buildOrgKnowledgeTools } from '../org-knowledge/website-content.js';
 import { createLogger } from '../../logger.js';
 
 const log = createLogger('Chat');
@@ -47,7 +53,7 @@ export const toolDeclarations = [
         item_id: { type: 'number', description: 'Fetch this exact item ID, whatever its status' },
         event_id: { type: 'number', description: 'Filter by event ID' },
         keyword: { type: 'string', description: 'Filter items whose description contains this keyword (case-insensitive)' },
-        status: { type: 'string', enum: ['open', 'done', 'stale', 'dismissed'], description: 'Filter by status. Defaults to open.' },
+        status: { type: 'string', enum: ['open', 'done', 'stale', 'dismissed'], description: 'Filter by status. Defaults to open. "stale" returns open items with no activity for 14+ days or whose event has ended or been archived.' },
       },
     },
   },
@@ -282,14 +288,18 @@ export const toolDeclarations = [
     },
   },
   {
+    name: 'calculate_eventbrite',
+    description: 'Required fixed calculator for Eventbrite forecasts, sellout projections, sales pace or velocity, historical check-in/no-show rates, and ticket targets based on seat capacity and expected turnout. Use its result instead of deriving the numbers yourself or asking the exploratory analyst. Supports PNG charts for projections and sales pace.',
+  },
+  {
     name: 'analyze_eventbrite',
-    description: 'Hand off a data-analysis question about Eventbrite data to a stronger model that will write and run Python (pandas/numpy) against archived JSON plus freshly captured read-only snapshots of active events. Use for: per-ticket-class breakdowns, affiliate/source analysis, registration pace by day, check-in / no-show rates, registration vs attendance comparisons, refund rates, revenue trends, growth over time, multi-event aggregates, ranking events by any metric, or anything beyond a one-shot lookup. Prefer this over scrolling Discord channels when the question is about concerts, tickets, attendees, sources, affiliates, or sales. Use sync_eventbrite_archive first when asking about past events that may not be archived yet. Returns the final answer plus the code that was run.',
+    description: 'Explore Eventbrite questions not handled by calculate_eventbrite, such as traffic sources, refund rates, revenue trends, check-in timing, and custom breakdowns. Writes and runs Python against archived JSON and fresh read-only snapshots. Do not use for projections, sales pace, check-in/no-show rates, or oversell targets. Use sync_eventbrite_archive first when asking about past events that may not be archived yet.',
     parameters: {
       type: 'object',
       properties: {
         question: { type: 'string', description: 'The analytical question, in plain English.' },
         context: { type: 'string', description: 'Optional extra context from the conversation that the analyst should know (e.g. specific event IDs or filters the user mentioned).' },
-        playbook: { type: 'string', enum: ['sales_health_check', 'traffic_conversion_analysis', 'source_gap_analysis', 'capacity_projection', 'weekday_venue_hypothesis_analysis'], description: 'Optional analysis playbook to steer common Eventbrite analyses.' },
+        playbook: { type: 'string', enum: ['sales_health_check', 'traffic_conversion_analysis', 'source_gap_analysis', 'weekday_venue_hypothesis_analysis'], description: 'Optional analysis playbook to steer common Eventbrite analyses.' },
       },
       required: ['question'],
     },
@@ -335,6 +345,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     case 'submit_feedback': return submitFeedbackTool(args, ctx);
     case 'sync_eventbrite_archive': return syncEventbriteArchiveTool(args);
     case 'get_eventbrite_live_sales': return getEventbriteLiveSalesTool(args);
+    case 'calculate_eventbrite': return calculateEventbrite(args, ctx.files);
     case 'analyze_eventbrite': return analyzeEventbriteTool(args, ctx);
     default: return JSON.stringify({ error: `Unknown tool: ${name}` });
   }
@@ -437,10 +448,11 @@ const toolSchemas: Record<string, z.ZodTypeAny> = {
   get_eventbrite_live_sales: z.object({
     event_id: z.string().optional().describe('Eventbrite event ID. Omit to get all active events.'),
   }),
+  calculate_eventbrite: eventbriteCalculationSchema,
   analyze_eventbrite: z.object({
     question: z.string().describe('The analytical question, in plain English.'),
     context: z.string().optional().describe('Optional extra context from the conversation that the analyst should know (e.g. specific event IDs or filters the user mentioned).'),
-    playbook: z.enum(['sales_health_check', 'traffic_conversion_analysis', 'source_gap_analysis', 'capacity_projection', 'weekday_venue_hypothesis_analysis']).optional().describe('Optional analysis playbook to steer common Eventbrite analyses.'),
+    playbook: z.enum(['sales_health_check', 'traffic_conversion_analysis', 'source_gap_analysis', 'weekday_venue_hypothesis_analysis']).optional().describe('Optional analysis playbook to steer common Eventbrite analyses.'),
   }),
 };
 
@@ -460,9 +472,8 @@ export function buildChatTools(ctx: ToolCallContext): Record<string, Tool> {
       execute: async (args) => executeTool(decl.name, args, ctx),
     });
   }
-  // OneDrive/SharePoint document tools; empty when Graph isn't configured.
-  Object.assign(tools, buildDocumentTools());
-  return tools;
+  // Document tools are empty when Graph isn't configured.
+  return { ...tools, ...buildMemoryTools(ctx), ...buildOrgKnowledgeTools(), ...buildDocumentTools() };
 }
 
 // ─── Tool Implementations ────────────────────────────────────────────────────
@@ -480,7 +491,9 @@ function queryItems(args: Record<string, unknown>): string {
   const status = (args.status as string) || 'open';
 
   let items: TrackerItem[];
-  if (eventId) {
+  if (status === 'stale') {
+    items = getStaleItems().filter((i) => !eventId || i.event_id === eventId);
+  } else if (eventId) {
     items = status === 'open' ? getOpenItemsForEvent(eventId) : getItemsForEvent(eventId).filter((i) => i.status === status);
   } else {
     items = getAllOpenItems();
@@ -499,9 +512,10 @@ function queryItems(args: Record<string, unknown>): string {
   if (items.length === 0) return JSON.stringify({ items: [], message: 'No items found.' });
 
   const ownersByItem = getOwnersForItemIds(items.map((item) => item.id));
+  const staleIds = new Set(getStaleItems().map((item) => item.id));
 
   return JSON.stringify({
-    items: items.map((i) => serializeItem(i, ownersByItem)),
+    items: items.map((i) => ({ ...serializeItem(i, ownersByItem), stale: staleIds.has(i.id) })),
   });
 }
 
@@ -540,6 +554,7 @@ function dismissItem(args: Record<string, unknown>): string {
   const item = getItemById(id);
   if (!item) return JSON.stringify({ error: `No item #${id} exists.` });
 
+  updateItemLastMentioned(id);
   markItemDismissed(id);
   return JSON.stringify({ success: true, message: `Item #${id} dismissed: "${item.description}"` });
 }
@@ -576,6 +591,7 @@ function updateEventTool(args: Record<string, unknown>): string {
 function updateItem(args: Record<string, unknown>): string {
   const id = args.item_id as number;
   if (!id) return JSON.stringify({ error: 'item_id is required' });
+  if (!getItemById(id)) return JSON.stringify({ error: `No item #${id} exists.` });
 
   const db = getDb();
 
@@ -594,6 +610,7 @@ function updateItem(args: Record<string, unknown>): string {
       .run(args.target_date, id);
   }
 
+  updateItemLastMentioned(id);
   return JSON.stringify({ success: true, message: `Item #${id} updated.` });
 }
 
@@ -649,6 +666,7 @@ function reassignItemsTool(args: Record<string, unknown>): string {
 
   if (moved.length > 0) {
     reassignItems(moved.map((item) => item.item_id), target.event_id);
+    for (const item of moved) updateItemLastMentioned(item.item_id);
   }
 
   const targetLabel = target.event?.name ?? 'Org-wide';
@@ -743,6 +761,7 @@ async function ingestItemsTool(args: Record<string, unknown>, ctx: ToolCallConte
   const dedupe = args.dedupe !== false;
   const updateDuplicates = args.update_duplicates === true;
   const existing = getAllOpenItems();
+  const events = getAllEvents();
   const db = getDb();
 
   const report = {
@@ -761,15 +780,30 @@ async function ingestItemsTool(args: Record<string, unknown>, ctx: ToolCallConte
     }
 
     let eventId = item.event_id ?? null;
-    if (eventId !== null && !getEventById(eventId)) {
-      report.warnings.push(`Item "${description.slice(0, 80)}" used unknown event_id ${eventId}; created/updated as org-wide instead.`);
-      eventId = null;
+    if (eventId !== null) {
+      const event = getEventById(eventId);
+      if (!event) {
+        report.warnings.push(`Item "${description.slice(0, 80)}" used unknown event_id ${eventId}; created/updated as org-wide instead.`);
+        eventId = null;
+      } else {
+        const conflict = findImportEventConflict(description, event, events);
+        if (conflict) {
+          report.warnings.push(`Item "${description.slice(0, 80)}" mentions ${conflict.name}, not ${event.name}. Left org-wide for review.`);
+          eventId = null;
+        }
+      }
     }
 
     try {
-      const owners = await resolveOwners(item);
+      const normalized = normalizeImportedOwners([
+        ...(item.owners ?? []),
+        ...(item.owner_names ?? []).map((name) => ({ name })),
+      ]);
+      report.warnings.push(...normalized.warnings.map((warning) => `Item "${description.slice(0, 80)}": ${warning}`));
+      const owners = await resolveOwners(normalized.owners);
       const ownerRows = owners.map((owner) => ({ owner_name: owner.owner_name, owner_id: owner.owner_id }));
       const match = dedupe ? findBestDuplicate(description, eventId, existing) : null;
+      if (match) updateItemLastMentioned(match.item.id);
 
       if (match && updateDuplicates) {
         if (item.target_date) {
@@ -922,12 +956,7 @@ function appendRemainder(lines: string[], total: number, limit: number, label: s
   if (remaining > 0) lines.push(`- ...and ${remaining} more ${label}${remaining === 1 ? '' : 's'}.`);
 }
 
-async function resolveOwners(item: IngestInputItem): Promise<ResolvedOwner[]> {
-  const inputs: OwnerInput[] = [
-    ...(item.owners ?? []),
-    ...((item.owner_names ?? []).map((name) => ({ name }))),
-  ];
-
+async function resolveOwners(inputs: OwnerInput[]): Promise<ResolvedOwner[]> {
   const seen = new Set<string>();
   const owners: ResolvedOwner[] = [];
 

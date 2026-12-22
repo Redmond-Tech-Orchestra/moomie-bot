@@ -12,7 +12,9 @@ import { initNotifications, initActivity, notifyUser } from './adapters/index.js
 import { mountMcp } from './features/admin/mcp-server.js';
 import { isDirectLoopbackRequest } from './features/admin/request-origin.js';
 import { getChatTurnStatus, setChatDraining } from './features/chat/active-turns.js';
-import { PORT, GITHUB_REPO } from './config.js';
+import { handleWebsiteMerge } from './features/org-knowledge/sync.js';
+import { resolveMergedTrackerItems } from './features/tracker/item-references.js';
+import { PORT, GITHUB_OWNER, GITHUB_REPO } from './config.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('Webhook');
@@ -75,6 +77,23 @@ export function startServer(discordClient: Client): express.Express {
 
     if (event === 'pull_request' && payload.action === 'opened') {
       await handlePullRequest(payload.pull_request, payload.repository?.name);
+    }
+
+    if (event === 'pull_request' && payload.action === 'closed' && payload.pull_request?.merged) {
+      // Fire and forget: syncing several places can take a while.
+      handleWebsiteMerge(payload.pull_request, payload.repository?.name).catch((err) => {
+        log.error('Concert sync after website merge failed:', err);
+      });
+    }
+
+    if (event === 'pull_request' && payload.action === 'closed' && process.env.GITHUB_WEBHOOK_SECRET) {
+      try {
+        const closed = resolveMergedTrackerItems(payload, GITHUB_OWNER);
+        if (closed.length > 0) log.info(`Merged PR resolved tracker items: ${closed.map((id) => `#${id}`).join(', ')}`);
+      } catch (err) {
+        // Don't fail the webhook: a GitHub retry would re-run the concert sync above.
+        log.error('Could not resolve tracker items from merged PR:', err);
+      }
     }
 
     if (event === 'issue_comment' && payload.action === 'created') {

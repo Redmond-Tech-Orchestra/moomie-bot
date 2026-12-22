@@ -5,7 +5,8 @@ import json
 import os
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 
 
@@ -621,21 +622,23 @@ def _date_units(groups, data_dir=None):
     return units
 
 
-def _leads(c, as_of_dt, bucket, data_dir=None):
+def _leads(c, as_of_dt, bucket, data_dir=None, class_ids=None):
     """Days between each active ticket's purchase and its own date's start (negative = door sale)."""
     out = []
-    for row, rb, _, start in _concert_rows(c, as_of_dt, data_dir):
+    for row, rb, tc, start in _concert_rows(c, as_of_dt, data_dir):
         created = utc(row.get("created"))
-        if created and start and _bucket_matches(bucket, rb):
+        if created and start and _bucket_matches(bucket, rb) and (
+            class_ids is None or (tc and str(tc["id"]) in class_ids)
+        ):
             out.append((start - created).total_seconds() / 86400)
     return out
 
 
-def _pace_units(units, bucket="all", days=60, as_of=None, data_dir=None):
+def _pace_units(units, bucket="all", days=60, as_of=None, data_dir=None, class_ids=None):
     result = []
     for c in units:
         as_of_dt = _concert_as_of(c, as_of, data_dir)
-        leads = _leads(c, as_of_dt, bucket, data_dir)
+        leads = _leads(c, as_of_dt, bucket, data_dir, class_ids)
         ended = _concert_ended(c, as_of, data_dir)
         now_tminus = max(0.0, (c["start"] - as_of_dt).total_seconds() / 86400)
         curve = []
@@ -864,16 +867,19 @@ def default_comparables(spec, n=3, min_registrations=500, data_dir=None):
     return picks
 
 
+def _offered_classes(event_id, data_dir=None):
+    sold = {str(r.get("ticket_class_id")) for r in active_attendees(event_id, data_dir)}
+    return {i: tc for i, tc in ticket_classes(event_id, data_dir).items() if not tc.get("hidden") or i in sold}
+
+
+def _class_bucket(tc):
+    return ticket_bucket({"ticket_class_name": tc.get("name")}, tc)
+
+
 def _capacity_for_ids(event_ids, bucket, data_dir=None):
-    total = 0
-    for e in event_ids:
-        sold = Counter(str(r.get("ticket_class_id")) for r in active_attendees(e, data_dir))
-        for tc_id, tc in ticket_classes(e, data_dir).items():
-            if tc.get("hidden") and not sold.get(tc_id):
-                continue
-            if _bucket_matches(bucket, ticket_bucket({"ticket_class_name": tc.get("name")}, tc)):
-                total += int(tc.get("quantity_total") or 0)
-    return total or None
+    return sum(int(tc.get("quantity_total") or 0)
+               for e in event_ids for tc in _offered_classes(e, data_dir).values()
+               if _bucket_matches(bucket, _class_bucket(tc))) or None
 
 
 def bucket_capacity(spec, bucket, data_dir=None):
@@ -883,7 +889,50 @@ def bucket_capacity(spec, bucket, data_dir=None):
 
 # ─── Projection ──────────────────────────────────────────────────────────────
 
-def sales_projection(spec, comparables=None, buckets=("free", "paid"), as_of=None, data_dir=None):
+def _class_price(tc):
+    if tc.get("free"):
+        return Decimal(0)
+    major_value = (tc.get("cost") or {}).get("major_value")
+    try:
+        price = Decimal(str(major_value))
+        return price if price.is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def _class_signature(tc):
+    name = " ".join((tc.get("name") or "").casefold().split())
+    return name, _class_bucket(tc), _class_price(tc), (tc.get("cost") or {}).get("currency")
+
+
+def _projection_groups(unit, buckets, by_ticket_class, data_dir):
+    if not by_ticket_class:
+        for b in buckets:
+            yield b, b, _capacity_for_ids(unit["event_ids"], b, data_dir), None
+        return
+    for tc_id, tc in _offered_classes(unit["event_ids"][0], data_dir).items():
+        b = _class_bucket(tc)
+        if b != "donation" and any(_bucket_matches(bucket, b) for bucket in buckets):
+            yield tc_id, b, int(tc.get("quantity_total") or 0) or None, tc
+
+
+def _comparable_class_leads(comparable, tc, data_dir):
+    signature = _class_signature(tc)
+    if not signature[0] or signature[2] is None:
+        return []
+    leads = []
+    for unit in _date_units([comparable], data_dir):
+        candidates = [i for i, other in _offered_classes(unit["event_ids"][0], data_dir).items()
+                      if _class_signature(other) == signature]
+        # IDs are local to an event. Never pool indistinguishable classes on a comparable date.
+        if len(candidates) > 1:
+            return None
+        if candidates:
+            leads.extend(_leads(unit, _concert_as_of(unit, None, data_dir), "all", data_dir, candidates))
+    return leads
+
+
+def sales_projection(spec, comparables=None, buckets=None, as_of=None, data_dir=None, *, by_ticket_class=False):
     """Project final sales with the ramp-percentage method, per date and bucket.
 
     For each comparable (default: 3 most recent ended concerts with 500+ tickets),
@@ -895,17 +944,26 @@ def sales_projection(spec, comparables=None, buckets=("free", "paid"), as_of=Non
     Every ticket is measured from its own date's start, for the target and the
     comparables. A multi-date run is projected per date, keyed like
     "Thu Jul 16 free", skipping buckets a date doesn't sell; a single date keeps
-    plain bucket keys ("free", "paid").
+    plain bucket keys ("free", "paid"). In ticket-class mode, entries use class
+    IDs per date, and historical classes must match name, bucket, price and currency.
     """
     import statistics
+    if buckets is None:
+        buckets = ("all",) if by_ticket_class else ("free", "paid")
     c = concert(spec, data_dir)
     as_of_dt = _concert_as_of(c, as_of, data_dir)
     if _concert_ended(c, as_of, data_dir):
         return {"label": c["label"], "ended": True, "buckets": {}}
-    comps = [concert(x, data_dir) for x in (comparables or default_comparables(c["event_ids"][0], data_dir=data_dir))]
+    comps = {x["key"]: x for x in (
+        concert(specifier, data_dir) for specifier in (
+            comparables or default_comparables(c["event_ids"][0], data_dir=data_dir)
+        )
+    )}
+    comps = [x for x in comps.values() if x["key"] != c["key"] and _concert_ended(x, as_of, data_dir)]
     units = [u for u in _date_units([c], data_dir) if not _concert_ended(u, as_of, data_dir)]
     multi = len(c["event_ids"]) > 1
-    tminus_of = {u["key"]: max(0.0, (u["start"] - as_of_dt).total_seconds() / 86400) for u in units}
+    unit_as_of = {u["key"]: _concert_as_of(u, as_of, data_dir) for u in units}
+    tminus_of = {u["key"]: max(0.0, (u["start"] - unit_as_of[u["key"]]).total_seconds() / 86400) for u in units}
     out = {"label": c["label"], "ended": False, "as_of": as_of_dt.isoformat(),
            "tminus": round(min(tminus_of.values()), 1),
            "comparables": [x["label"] for x in comps], "buckets": {}}
@@ -913,16 +971,23 @@ def sales_projection(spec, comparables=None, buckets=("free", "paid"), as_of=Non
     for u in units:
         tminus = tminus_of[u["key"]]
         future_days = [d for d in range(int(tminus), -1, -1) if d < tminus] or [0]
-        for b in buckets:
-            current = len(_leads(u, as_of_dt, b, data_dir))
-            capacity = _capacity_for_ids(u["event_ids"], b, data_dir)
-            if multi and not current and not capacity:
+        for key, b, capacity, tc in _projection_groups(u, buckets, by_ticket_class, data_dir):
+            current = len(_leads(u, unit_as_of[u["key"]], b, data_dir, [key] if tc is not None else None))
+            if tc is None and multi and not current and not capacity:
                 continue
             per_comp, curves = [], []
             for x in comps:
-                if (x["key"], b) not in comp_leads:
-                    comp_leads[(x["key"], b)] = _leads(x, _concert_as_of(x, None, data_dir), b, data_dir)
-                leads = comp_leads[(x["key"], b)]
+                selector = _class_signature(tc) if tc is not None else b
+                if (x["key"], selector) not in comp_leads:
+                    comp_leads[(x["key"], selector)] = (
+                        _comparable_class_leads(x, tc, data_dir) if tc is not None
+                        else _leads(x, _concert_as_of(x, None, data_dir), b, data_dir)
+                    )
+                leads = comp_leads[(x["key"], selector)]
+                if tc is not None and not leads:
+                    reason = "ambiguous matching ticket classes" if leads is None else "no sales for a matching ticket class"
+                    per_comp.append({"label": x["label"], "pct_at_tminus": None, "projected_final": None, "skipped": reason})
+                    continue
                 at_t = sum(1 for v in leads if v >= tminus)
                 final = len(leads)
                 if not at_t or not final:
@@ -933,6 +998,11 @@ def sales_projection(spec, comparables=None, buckets=("free", "paid"), as_of=Non
                 per_comp.append({"label": x["label"], "pct_at_tminus": round(at_t / final * 100, 1), "projected_final": round(current * final / at_t)})
             entry = {"bucket": b, "date": u.get("date"), "event_ids": u["event_ids"], "tminus": round(tminus, 1),
                      "current": current, "capacity": capacity, "by_comparable": per_comp}
+            if tc is not None:
+                price = _class_price(tc)
+                entry.update(ticket_class_id=key, ticket_class_name=tc.get("name") or key,
+                             price=float(price) if price is not None else None,
+                             currency=(tc.get("cost") or {}).get("currency"))
             if curves:
                 cap = (lambda v: min(v, capacity)) if capacity else (lambda v: v)
                 points = []
@@ -945,11 +1015,11 @@ def sales_projection(spec, comparables=None, buckets=("free", "paid"), as_of=Non
                     "curve": [(round(tminus, 2), current, current, current)] + points,
                     "sells_out_by": next((p[0] for p in points if capacity and p[2] >= capacity), None),
                 })
-            out["buckets"][f"{u['date']} {b}" if multi else b] = entry
+            out["buckets"][f"{u['date']} {key}" if multi else key] = entry
     return out
 
 
-def chart_sales_projection(spec, comparables=None, buckets=("free", "paid"), days=60, as_of=None, filename=None, data_dir=None):
+def chart_sales_projection(spec, comparables=None, buckets=None, days=60, as_of=None, filename=None, data_dir=None, *, by_ticket_class=False):
     """Standard projection chart: actual so far, median projection, min..max band, capacity line.
 
     One panel per projected (date, bucket); multi-date runs get a panel per date.
@@ -959,16 +1029,19 @@ def chart_sales_projection(spec, comparables=None, buckets=("free", "paid"), day
     import matplotlib.pyplot as plt
     if isinstance(buckets, str):
         buckets = (buckets,)
-    proj = sales_projection(spec, comparables, buckets, as_of, data_dir)
+    proj = sales_projection(spec, comparables, buckets, as_of, data_dir, by_ticket_class=by_ticket_class)
+    if not proj["buckets"]:
+        raise ValueError("No active sales projection to chart.")
     c = concert(spec, data_dir)
     color = concert_color(c["event_ids"][0], data_dir)
-    panels = list(proj["buckets"].items()) or [(b, {"bucket": b, "event_ids": c["event_ids"][:1]}) for b in buckets]
+    panels = list(proj["buckets"].values())
     units = {u["event_ids"][0]: u for u in _date_units([c], data_dir)}
     fig, axes = plt.subplots(len(panels), 1, figsize=(10, 4.2 * len(panels)), sharex=True, squeeze=False)
-    for ax, (key, e) in zip(axes[:, 0], panels):
+    for ax, e in zip(axes[:, 0], panels):
         b = e["bucket"]
         unit = units[e["event_ids"][0]]
-        actual = _pace_units([unit], b, days, as_of, data_dir)["concerts"][0]["curve"]
+        tc_id = e.get("ticket_class_id")
+        actual = _pace_units([unit], b, days, as_of, data_dir, [tc_id] if tc_id else None)["concerts"][0]["curve"]
         ax.plot([p[0] for p in actual], [p[1] for p in actual], color=color, linewidth=2.4, label=f"Actual: {e.get('current', 0):,} today")
         if e.get("curve"):
             xs = [p[0] for p in e["curve"]]
@@ -980,6 +1053,9 @@ def chart_sales_projection(spec, comparables=None, buckets=("free", "paid"), day
         if e.get("tminus") is not None:
             ax.axvline(e["tminus"], color="0.4", linestyle="--", linewidth=1)
         title = BUCKET_TITLES.get(b, b)
+        if tc_id:
+            price = f"{e['price']:g} {e['currency'] or ''}".strip() if e["price"] is not None else "price unknown"
+            title = f"{e['ticket_class_name']} ({price}, ID {tc_id})"
         ax.set_title(f"{e['date']}: {title}" if e.get("date") else title, fontsize=11, loc="left")
         ax.set_ylabel("Cumulative registrations")
         ax.grid(True, alpha=0.3)
@@ -1121,6 +1197,92 @@ def chart_sources(spec, top=10, window_days=7, as_of=None, filename=None, data_d
 
 CHECKIN_EARLY_MIN = -15
 CHECKIN_LATE_MIN = 5
+
+
+ATTENDANCE_BUCKETS = {
+    "ga": ("free",),
+    "premium": ("paid",),
+    "free": ("free", "ada_free"),
+    "paid": ("paid", "ada_paid"),
+    "ada_free": ("ada_free",),
+    "ada_paid": ("ada_paid",),
+}
+
+
+def _attendance_counts(checkins, registered):
+    no_shows = registered - checkins
+    return {"checked_in": checkins, "registered": registered, "no_shows": no_shows,
+            "checkin_pct": round(100 * checkins / registered, 2) if registered else None,
+            "no_show_pct": round(100 * no_shows / registered, 2) if registered else None}
+
+
+def attendance_rates(concerts=None, data_dir=None):
+    """Pool registered tickets from frozen, ended dates, excluding non-seat donations and holds."""
+    groups = _resolve_concerts(concerts, data_dir) if concerts else _all_concerts(data_dir)
+    totals, scans = Counter(), Counter()
+    dates, excluded = [], []
+    for unit in _date_units(groups, data_dir):
+        e = unit["event_ids"][0]
+        info = {"event_id": e, "label": unit["label"], "date": event_label(e, data_dir)}
+        if (not has_ended(e, data_dir=data_dir) or not meta(e, data_dir).get("frozen")
+                or event(e, data_dir).get("status") in ("canceled", "draft")):
+            if concerts:
+                excluded.append(info)
+            continue
+        summary = ticket_bucket_summary(e, data_dir=data_dir)
+        counts = {}
+        for tier, buckets in ATTENDANCE_BUCKETS.items():
+            registered = sum(summary.get(b, {}).get("registrations", 0) for b in buckets)
+            checked_in = sum(summary.get(b, {}).get("checked_in", 0) for b in buckets)
+            if registered:
+                totals[tier] += registered
+                scans[tier] += checked_in
+                counts[tier] = _attendance_counts(checked_in, registered)
+        if counts:
+            dates.append(dict(info, tiers=counts))
+    return {
+        "tiers": {tier: _attendance_counts(scans[tier], totals[tier]) for tier in ATTENDANCE_BUCKETS},
+        "dates": dates, "excluded_unsettled_or_cancelled": excluded,
+        "method": "Pooled Eventbrite door scans / active registrations from frozen, ended concert dates. "
+                  "Refunds, cancellations, donations, and reserved holds are excluded. "
+                  "GA and premium are non-ADA free and paid classes respectively; free and paid include ADA, "
+                  "and zero-price comps on paid classes stay paid. An unscanned ticket counts as a no-show.",
+    }
+
+
+def oversell_recommendation(seat_capacity, target_fill_pct, tier="ga", concerts=None, data_dir=None):
+    """Return a total registration target based on expected check-ins, not a guarantee of turnout."""
+    if type(seat_capacity) is not int or seat_capacity < 1:
+        raise ValueError("Seat capacity must be a positive whole number.")
+    if type(target_fill_pct) not in (int, float) or not 0 < target_fill_pct <= 100:
+        raise ValueError("Target fill must be a percentage greater than 0 and at most 100.")
+    if tier not in ATTENDANCE_BUCKETS:
+        raise ValueError("Choose a supported attendance tier.")
+    from math import ceil
+
+    history = attendance_rates(concerts, data_dir)
+    counts = history["tiers"][tier]
+    target_seats = ceil(seat_capacity * Fraction(str(target_fill_pct)) / 100)
+    result = {
+        "seat_capacity": seat_capacity, "target_fill_pct": target_fill_pct, "target_seats": target_seats,
+        "tier": tier, "historical_attendance": counts,
+        "dates": [dict(event_id=d["event_id"], label=d["label"], date=d["date"], **d["tiers"][tier])
+                  for d in history["dates"] if tier in d["tiers"]],
+        "excluded_unsettled_or_cancelled": history["excluded_unsettled_or_cancelled"],
+        "method": history["method"],
+        "assumption": "Future check-in rate equals the pooled historical rate. "
+                      "This is an expected turnout, not a guarantee or authorization to exceed venue limits.",
+        "tickets_to_sell": None,
+    }
+    if not counts["checked_in"]:
+        result["unavailable"] = ("No historical registrations for this tier." if not counts["registered"]
+                                 else "Historical check-in rate is 0%; no finite ticket target.")
+        return result
+    rate = Fraction(counts["checked_in"], counts["registered"])
+    tickets = ceil(target_seats / rate)
+    result.update(tickets_to_sell=tickets, tickets_above_seat_capacity=max(0, tickets - seat_capacity),
+                  expected_checkins=round(float(tickets * rate), 2))
+    return result
 
 
 def checkin_timing(concerts, data_dir=None):
@@ -1315,6 +1477,37 @@ def sales_report(spec=None, as_of=None, data_dir=None):
         lines.append(f"Compared with: {', '.join(comp_labels)}.")
     return {"label": c["label"], "files": files, "summary": "\n".join(lines)}
 `;
+
+export const EVENTBRITE_CALCULATION_PY = `
+import json, os
+from eventbrite_kernels import (
+    attendance_rates, oversell_recommendation, sales_pace, sales_projection,
+    chart_sales_pace, chart_sales_projection,
+)
+
+args = json.loads(os.environ["EVENTBRITE_CALCULATION"])
+calculation = args["calculation"]
+try:
+    if calculation == "projection":
+        calculate = chart_sales_projection if args.get("chart") else sales_projection
+        result = calculate(args["concert"], comparables=args.get("comparables"),
+                           by_ticket_class=args.get("by_ticket_class", False))
+    elif calculation == "sales_pace":
+        bucket, days = args.get("bucket", "all"), args.get("days", 60)
+        if args.get("chart"):
+            result = chart_sales_pace(args["concerts"], buckets=(bucket,), days=days)
+        else:
+            result = sales_pace(args["concerts"], bucket, days)
+    elif calculation == "attendance_rates":
+        result = attendance_rates(args.get("concerts"))
+    elif calculation == "oversell":
+        result = oversell_recommendation(args["seat_capacity"], args["target_fill_pct"], args["tier"], args.get("concerts"))
+    else:
+        raise ValueError("Unknown Eventbrite calculation.")
+except ValueError as err:
+    result = {"error": str(err)}
+print(json.dumps(result, allow_nan=False))
+`.trim();
 
 export function eventbriteKernelPrelude(): string {
   return [

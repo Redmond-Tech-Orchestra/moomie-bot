@@ -225,4 +225,85 @@ export async function mergePullRequest(repo: string, prNumber: number, opts: Mer
   return data.sha;
 }
 
+/** Read a UTF-8 file from an org repo at `ref` (default branch when omitted). Undefined if missing. */
+export async function getRepoFileText(repo: string, filePath: string, ref?: string): Promise<string | undefined> {
+  const octokit = getOctokit();
+  try {
+    const { data } = await octokit.repos.getContent({ owner: GITHUB_OWNER, repo, path: filePath, ref });
+    if (Array.isArray(data) || data.type !== 'file' || !('content' in data)) return undefined;
+    return Buffer.from(data.content, 'base64').toString('utf-8');
+  } catch (err) {
+    if ((err as { status?: number }).status === 404) return undefined;
+    throw err;
+  }
+}
+
+/** First parent SHA of a commit (the pre-merge state for a merge/squash commit). */
+export async function getCommitParentSha(repo: string, sha: string): Promise<string | undefined> {
+  const octokit = getOctokit();
+  const { data } = await octokit.repos.getCommit({ owner: GITHUB_OWNER, repo, ref: sha });
+  return data.parents[0]?.sha;
+}
+
+/** File paths changed by a PR (first 300, which is plenty for content PRs). */
+export async function listPullRequestFiles(repo: string, prNumber: number): Promise<string[]> {
+  const octokit = getOctokit();
+  const files = await octokit.paginate(octokit.pulls.listFiles, { owner: GITHUB_OWNER, repo, pull_number: prNumber, per_page: 100 });
+  return files.map((f) => f.filename);
+}
+
+export interface RepoIssue {
+  number: number;
+  title: string;
+  body: string | null;
+  state: string;
+  htmlUrl: string;
+}
+
+/** All issues (not PRs) in an org repo, open and closed. */
+export async function listRepoIssues(repo: string): Promise<RepoIssue[]> {
+  const octokit = getOctokit();
+  const issues = await octokit.paginate(octokit.issues.listForRepo, { owner: GITHUB_OWNER, repo, state: 'all', per_page: 100 });
+  return issues
+    .filter((i) => !i.pull_request)
+    .map((i) => ({ number: i.number, title: i.title, body: i.body ?? null, state: i.state, htmlUrl: i.html_url }));
+}
+
+export async function updateIssueBody(repo: string, issueNumber: number, body: string): Promise<void> {
+  const octokit = getOctokit();
+  await octokit.issues.update({ owner: GITHUB_OWNER, repo, issue_number: issueNumber, body });
+}
+
+/**
+ * Set a DATE field on the org Project (v2) item for an issue. Returns false
+ * when the issue isn't on that project or the field doesn't exist. Throws on
+ * permission errors (needs the App's "Organization projects" permission).
+ */
+export async function setProjectIssueDate(repo: string, issueNumber: number, projectNumber: number, fieldName: string, date: string): Promise<boolean> {
+  const octokit = getOctokit();
+  const found = await octokit.graphql<{
+    repository: { issue: { projectItems: { nodes: { id: string; project: { id: string; number: number; field: { id: string } | null } }[] } } | null };
+  }>(`
+    query($owner: String!, $repo: String!, $number: Int!, $field: String!) {
+      repository(owner: $owner, name: $repo) {
+        issue(number: $number) {
+          projectItems(first: 20) {
+            nodes { id project { id number field(name: $field) { ... on ProjectV2Field { id } } } }
+          }
+        }
+      }
+    }
+  `, { owner: GITHUB_OWNER, repo, number: issueNumber, field: fieldName });
+  const item = found.repository.issue?.projectItems.nodes.find((n) => n.project.number === projectNumber);
+  if (!item?.project.field?.id) return false;
+  await octokit.graphql(`
+    mutation($project: ID!, $item: ID!, $field: ID!, $date: Date!) {
+      updateProjectV2ItemFieldValue(input: { projectId: $project, itemId: $item, fieldId: $field, value: { date: $date } }) {
+        projectV2Item { id }
+      }
+    }
+  `, { project: item.project.id, item: item.id, field: item.project.field.id, date });
+  return true;
+}
+
 

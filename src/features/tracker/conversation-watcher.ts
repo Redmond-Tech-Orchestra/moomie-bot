@@ -1,14 +1,13 @@
 import { ChannelType, MessageFlags, type Client, type Message, type TextChannel } from '../../adapters/index.js';
 import { z } from 'zod';
 import { loadPrompt } from '../../prompts/load-prompt.js';
-import { ARCHIVED_CATEGORY_ID, TRACKER_IGNORED_CHANNEL_IDS, TRACKER_SWIMLANE_DATE, modelFor } from '../../config.js';
+import { ARCHIVED_CATEGORY_ID, DISCORD_GUILD_ID, TRACKER_IGNORED_CHANNEL_IDS, TRACKER_SWIMLANE_DATE, modelFor } from '../../config.js';
 import { generateLlmObject, hasLlmKey } from '../../llm.js';
 import { createLogger } from '../../logger.js';
 
 const log = createLogger('Tracker');
 import {
   getActiveEvents,
-  getOpenItemsForEvent,
   getEventByChannelId,
   getAllOpenItems,
   getItemById,
@@ -16,9 +15,12 @@ import {
   markItemDone,
   setItemsThread,
   updateItemDescription,
+  updateItemLastMentioned,
+  getOpenItemIdsForThread,
   type TrackerEvent,
   type TrackerItem,
 } from './store.js';
+import { referencedTrackerItemIds } from './item-references.js';
 import {
   planTrackingPosts,
   type ClosedItemResult,
@@ -87,6 +89,7 @@ interface ExtractionResult {
   items: ExtractedItem[];
   completions: ExtractedCompletion[];
   nudges: ExtractedNudge[];
+  mentioned_item_ids: number[];
 }
 
 const extractedItemSchema = z.object({
@@ -119,6 +122,7 @@ const extractionResultSchema = z.object({
   items: z.array(extractedItemSchema),
   completions: z.array(extractedCompletionSchema),
   nudges: z.array(extractedNudgeSchema),
+  mentioned_item_ids: z.array(z.number().int().positive()),
 }) satisfies z.ZodType<ExtractionResult>;
 
 // ─── Public API ──────────────────────────────────────────────────────────────
@@ -127,8 +131,21 @@ export function registerConversationWatcher(client: Client): void {
   discordClient = client;
 
   client.on('messageCreate', (message) => {
-    if (!shouldBuffer(message)) return;
-    bufferMessage(message);
+    if (message.author.bot || message.guild?.id !== DISCORD_GUILD_ID) return;
+    const channel = message.channel;
+    if (TRACKER_IGNORED_CHANNEL_IDS.includes(channel.id) ||
+        ('parentId' in channel && channel.parentId && TRACKER_IGNORED_CHANNEL_IDS.includes(channel.parentId))) return;
+    try {
+      const ids = new Set(referencedTrackerItemIds(message.content));
+      if (channel.isThread()) {
+        const threadItems = getOpenItemIdsForThread(channel.id);
+        if (threadItems.length === 1) ids.add(threadItems[0]);
+      }
+      for (const id of ids) updateItemLastMentioned(id);
+      if (shouldBuffer(message)) bufferMessage(message);
+    } catch (err) {
+      log.error(`Could not record tracker message in channel ${channel.id}:`, err);
+    }
   });
 
   log.info('Conversation watcher registered');
@@ -232,8 +249,13 @@ async function processConversation(channelId: string, messages: BufferedMessage[
 
   // Build context
   const events = getActiveEvents();
+  const channelEvent = resolveTrackerLaneForChannel(channelId);
+  const contextEvents = channelEvent && !events.some((event) => event.id === channelEvent.id)
+    ? [...events, channelEvent] : events;
   const eventsContext = buildEventsContext(events);
-  const openItemsContext = buildOpenItemsContext(events);
+  const contextItems = getAllOpenItems().filter((item) =>
+    item.event_id === null || contextEvents.some((event) => event.id === item.event_id));
+  const openItemsContext = buildOpenItemsContext(contextEvents, contextItems);
 
   // Build transcript. Lines are numbered so the extractor can point at the
   // message each item came from.
@@ -249,6 +271,10 @@ async function processConversation(channelId: string, messages: BufferedMessage[
   // Call the LLM
   const result = await extractItems(transcript, eventsContext, openItemsContext, channelId, channelName);
   if (!result) return;
+  const contextById = new Map(contextItems.map((item) => [item.id, item]));
+  for (const id of new Set(result.mentioned_item_ids)) {
+    if (contextById.has(id)) updateItemLastMentioned(id);
+  }
 
   // Nothing actionable at all
   if (result.items.length === 0 && result.completions.length === 0 && (!result.nudges || result.nudges.length === 0)) return;
@@ -267,7 +293,7 @@ async function processConversation(channelId: string, messages: BufferedMessage[
   // Match completions to existing tracked items
   const matchedCompletions: { completion: ExtractedCompletion; item: TrackerItem }[] = [];
   for (const completion of result.completions) {
-    const match = findCompletionMatch(completion, events);
+    const match = findCompletionMatch(completion, contextById);
     if (match) {
       matchedCompletions.push({ completion, item: match });
     }
@@ -304,11 +330,12 @@ async function processConversation(channelId: string, messages: BufferedMessage[
 
   // Record everything right away; corrections happen by replying in plain language.
   const saved = await saveItemsWithDedup(result.items, events, channelId, messages);
+  for (const item of saved) updateItemLastMentioned(item.itemId);
 
   const closed: ClosedItemResult[] = [];
   const closedIds = new Set<number>();
   for (const { completion, item } of matchedCompletions) {
-    if (closedIds.has(item.id)) continue;
+    if (closedIds.has(item.id) || getItemById(item.id)?.status !== 'open') continue;
     closedIds.add(item.id);
     markItemDone(item.id);
     closed.push({
@@ -413,11 +440,11 @@ function buildEventsContext(events: TrackerEvent[]): string {
   }).join('\n');
 }
 
-function buildOpenItemsContext(events: TrackerEvent[]): string {
+function buildOpenItemsContext(events: TrackerEvent[], openItems: TrackerItem[]): string {
   const sections: string[] = [];
 
   // Include org-wide items (no event association)
-  const orgItems = getAllOpenItems().filter(i => !i.event_id);
+  const orgItems = openItems.filter(i => !i.event_id);
   if (orgItems.length > 0) {
     sections.push('Org-wide open items:\n' + orgItems.map((i) =>
       `- [#${i.id}] ${i.description}${i.owner_name ? ` (owner: ${i.owner_name})` : ''}`
@@ -425,7 +452,7 @@ function buildOpenItemsContext(events: TrackerEvent[]): string {
   }
 
   for (const event of events) {
-    const items = getOpenItemsForEvent(event.id);
+    const items = openItems.filter((item) => item.event_id === event.id);
     if (items.length === 0) continue;
     sections.push(`Open items for ${event.name}:\n` + items.map((i) =>
       `- [#${i.id}] ${i.description}${i.owner_name ? ` (owner: ${i.owner_name})` : ''}`
@@ -469,7 +496,7 @@ async function extractItems(
       channel_name: channelName,
       model: modelFor('extract'),
       input_summary: inputSummary,
-      output_json: JSON.stringify(parsed),
+      output_json: JSON.stringify({ items: parsed.items, completions: parsed.completions, nudges: parsed.nudges }),
       result: `${itemCount} items, ${completionCount} completions, ${nudgeCount} nudges`,
       tokens_in: inputTokens,
       tokens_out: outputTokens,
@@ -635,15 +662,11 @@ async function saveItemsWithDedup(
 
 function findCompletionMatch(
   completion: ExtractedCompletion,
-  events: TrackerEvent[],
+  contextById: Map<number, TrackerItem>,
 ): TrackerItem | null {
   // If the LLM returned a tracker item ID, use it directly
   if (completion.item_id) {
-    for (const event of events) {
-      const items = getOpenItemsForEvent(event.id);
-      const direct = items.find((i) => i.id === completion.item_id);
-      if (direct) return direct;
-    }
+    return contextById.get(completion.item_id) ?? null;
   }
 
   // Fallback: keyword matching
@@ -654,22 +677,20 @@ function findCompletionMatch(
   let bestMatch: TrackerItem | null = null;
   let bestScore = 0;
 
-  for (const event of events) {
-    const items = getOpenItemsForEvent(event.id);
-    for (const item of items) {
-      const itemWords = item.description.toLowerCase().split(/\s+/).filter((w) => w.length > 3);
-      const overlap = itemWords.filter((w) => completionWords.has(w)).length;
-      const score = itemWords.length > 0 ? overlap / itemWords.length : 0;
+  for (const item of contextById.values()) {
+    if (item.event_id === null) continue;
+    const itemWords = item.description.toLowerCase().split(/\s+/).filter((w) => w.length > 3);
+    const overlap = itemWords.filter((w) => completionWords.has(w)).length;
+    const score = itemWords.length > 0 ? overlap / itemWords.length : 0;
 
-      const ownerMatch = completion.owner && item.owner_name &&
-        completion.owner.toLowerCase() === item.owner_name.toLowerCase();
+    const ownerMatch = completion.owner && item.owner_name &&
+    completion.owner.toLowerCase() === item.owner_name.toLowerCase();
 
-      const finalScore = score + (ownerMatch ? 0.3 : 0);
+    const finalScore = score + (ownerMatch ? 0.3 : 0);
 
-      if (finalScore > bestScore && finalScore >= 0.4) {
-        bestScore = finalScore;
-        bestMatch = item;
-      }
+    if (finalScore > bestScore && finalScore >= 0.4) {
+    bestScore = finalScore;
+    bestMatch = item;
     }
   }
 

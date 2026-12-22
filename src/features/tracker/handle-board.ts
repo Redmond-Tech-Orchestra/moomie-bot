@@ -1,5 +1,5 @@
 import type { CommandContext } from '../../types.js';
-import { getActiveEvents, getItemsForEvent, getOrphanItems, isClosedItemStatus, type TrackerEvent, type TrackerItem } from './store.js';
+import { getActiveEvents, getEndedEventsWithOpenItems, getEventById, getItemsForEvent, getOrphanItems, getStaleItems, isClosedItemStatus, seattleToday, STALE_DAYS, type TrackerEvent, type TrackerItem } from './store.js';
 import { buildBoardActionRows } from './board-interactions.js';
 import { chunkText, DISCORD_CHUNK_MAX } from '../../adapters/chunk.js';
 import { TRACKER_SWIMLANE_DATE } from '../../config.js';
@@ -9,7 +9,7 @@ export const description = 'Swimlane-centric status board';
 
 export async function execute(ctx: CommandContext, args: string): Promise<void> {
   const events = getActiveEvents();
-  if (events.length === 0) {
+  if (events.length === 0 && getEndedEventsWithOpenItems().length === 0) {
     await ctx.reply('No board swimlanes tracked yet. Events are auto-detected from Performances channels; other channels can be opted in with TRACKER_SWIMLANE_CHANNEL_IDS.');
     return;
   }
@@ -24,7 +24,7 @@ export async function execute(ctx: CommandContext, args: string): Promise<void> 
       await sendChunked(ctx, formatOrgBoard() + footer, { defer: false, components });
       return;
     }
-    const event = events.find((e) => e.id === eventId);
+    const event = events.find((e) => e.id === eventId) ?? getEventById(eventId);
     if (!event) {
       await ctx.reply('Event not found.');
       return;
@@ -50,7 +50,7 @@ async function sendUnconsolidatedBoard(ctx: CommandContext, events: TrackerEvent
     sentAny = true;
   }
 
-  for (const event of events) {
+  for (const event of [...events, ...getEndedEventsWithOpenItems()]) {
     const items = getItemsForEvent(event.id).filter((i) => !isClosedItemStatus(i.status));
     if (items.length === 0) continue;
     const { components, footer } = buildActionRow(items);
@@ -136,11 +136,12 @@ function formatOrgBoard(): string {
     return lines.join('\n');
   }
 
-  const open = items.filter((i) => i.status === 'open');
-  const stale = items.filter((i) => i.status === 'stale');
+  const staleIds = getStaleItemIds();
+  const open = items.filter((i) => i.status === 'open' && !staleIds.has(i.id));
+  const stale = items.filter((i) => staleIds.has(i.id));
 
   if (stale.length > 0) {
-    lines.push('**🔕 Stale:**');
+    lines.push(`**🔕 Stale (no activity ${STALE_DAYS}+ days):**`);
     for (const item of stale) lines.push(formatItem(item, '⏸️'));
     lines.push('');
   }
@@ -153,11 +154,23 @@ function formatOrgBoard(): string {
   return lines.join('\n');
 }
 
+function getStaleItemIds(): Set<number> {
+  return new Set(getStaleItems().map((item) => item.id));
+}
+
+function isEventEnded(event: TrackerEvent): boolean {
+  if (!event.date || event.date === TRACKER_SWIMLANE_DATE) return false;
+  return event.archived === 1 || (event.end_date ?? event.date) < seattleToday();
+}
+
 function formatEventBoard(event: TrackerEvent): string {
   const items = getItemsForEvent(event.id).filter((i) => !isClosedItemStatus(i.status));
-  const heading = event.date && event.date !== TRACKER_SWIMLANE_DATE
-    ? `## 🎵 ${event.name} (${formatDate(event.date)}) — ${formatTMinus(event.date)}\n`
-    : `## ${formatSwimlaneEmoji(event)} ${event.name}\n`;
+  const ended = isEventEnded(event);
+  const heading = ended
+    ? `## 🔕 ${event.name} (${event.archived ? 'archived' : `ended ${formatDate(event.end_date ?? event.date!)}`})\n`
+    : event.date && event.date !== TRACKER_SWIMLANE_DATE
+      ? `## 🎵 ${event.name} (${formatDate(event.date)}) — ${formatTMinus(event.date)}\n`
+      : `## ${formatSwimlaneEmoji(event)} ${event.name}\n`;
 
   const lines: string[] = [heading];
 
@@ -166,9 +179,16 @@ function formatEventBoard(event: TrackerEvent): string {
     return lines.join('\n');
   }
 
+  if (ended) {
+    lines.push('**🔕 Stale (event is over, still open):**');
+    for (const item of items) lines.push(formatItem(item, '⏸️'));
+    return lines.join('\n');
+  }
+
   // Group by status
-  const open = items.filter((i) => i.status === 'open');
-  const stale = items.filter((i) => i.status === 'stale');
+  const staleIds = getStaleItemIds();
+  const open = items.filter((i) => i.status === 'open' && !staleIds.has(i.id));
+  const stale = items.filter((i) => staleIds.has(i.id));
 
   // Show overdue items first
   const overdue = open.filter((i) => isOverdue(i));
@@ -183,7 +203,7 @@ function formatEventBoard(event: TrackerEvent): string {
   }
 
   if (stale.length > 0) {
-    lines.push('**🔕 Stale (no activity 14+ days):**');
+    lines.push(`**🔕 Stale (no activity ${STALE_DAYS}+ days):**`);
     for (const item of stale) {
       lines.push(formatItem(item, '⏸️'));
     }
