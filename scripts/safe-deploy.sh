@@ -7,9 +7,10 @@
 #
 # Why it's careful: the GitHub Action fires on every push to main, which is
 # exactly when self-patch PRs land — i.e. when a coding job is likely running.
-# A naive `docker compose up -d --build` recreates the container and kills the
-# in-flight job. Instead we:
-#   1. Build the new image (does NOT touch the running container).
+# Build the image in GitHub Actions for production deploys so image construction
+# does not consume server disk. Manual deploys build locally as a fallback.
+# Instead of recreating the container while building, we:
+#   1. Pull the prebuilt image, or build locally (does NOT touch the running container).
 #   2. Ask the bot to drain (finish active coding/chat work, stop taking new work).
 #   3. Wait for running work to settle, capped at one job timeout.
 #   4. Swap to the new image.
@@ -30,9 +31,20 @@ cd "$(dirname "$0")/.."   # repo root (e.g. /opt/moomie-bot)
 STATUS_URL="http://localhost:3000"
 MAX_WAIT_SECONDS="${DEPLOY_MAX_WAIT_SECONDS:-2400}"
 FORCE="${DEPLOY_FORCE:-0}"
-IMAGE_NAME="${MOOMIE_IMAGE_NAME:-moomie-bot-bot:latest}"
+PREBUILT_IMAGE="${MOOMIE_IMAGE:-}"
+IMAGE_NAME="${PREBUILT_IMAGE:-${MOOMIE_IMAGE_NAME:-moomie-bot-bot:latest}}"
 ROLLBACK_IMAGE="${MOOMIE_ROLLBACK_IMAGE:-moomie-bot-bot:rollback}"
 HEALTH_WAIT_SECONDS="${DEPLOY_HEALTH_WAIT_SECONDS:-120}"
+if [ -n "$PREBUILT_IMAGE" ]; then
+  MIN_FREE_DOCKER_MB="${DEPLOY_MIN_FREE_DOCKER_MB:-5120}"
+else
+  MIN_FREE_DOCKER_MB="${DEPLOY_MIN_FREE_DOCKER_MB:-8192}"
+fi
+if [[ ! "$MIN_FREE_DOCKER_MB" =~ ^[0-9]+$ ]] || [ "$MIN_FREE_DOCKER_MB" -le 0 ]; then
+  echo "DEPLOY_MIN_FREE_DOCKER_MB must be a positive integer." >&2
+  exit 1
+fi
+export MOOMIE_IMAGE="$IMAGE_NAME"
 
 # Honor a [force-deploy] marker in the latest commit message (Action path).
 if git rev-parse --git-dir >/dev/null 2>&1; then
@@ -56,14 +68,27 @@ undrain() {
 }
 trap undrain EXIT
 
+docker_root="$(docker info --format '{{.DockerRootDir}}')"
+available_kb="$(df -Pk "$docker_root" | awk 'NR == 2 { print $4 }')"
+required_kb=$((MIN_FREE_DOCKER_MB * 1024))
+if [ -z "$available_kb" ] || [ "$available_kb" -lt "$required_kb" ]; then
+  echo "Not enough free space for Docker operation: need ${MIN_FREE_DOCKER_MB} MiB in $docker_root." >&2
+  exit 1
+fi
+
 current_image="$(docker inspect --format '{{.Image}}' moomie-bot 2>/dev/null || true)"
 if [ -n "$current_image" ]; then
   echo "==> Saving current image as $ROLLBACK_IMAGE…"
   docker image tag "$current_image" "$ROLLBACK_IMAGE"
 fi
 
-echo "==> Building new image with current base images (running container untouched)…"
-docker compose build --pull
+if [ -n "$PREBUILT_IMAGE" ]; then
+  echo "==> Pulling prebuilt image $IMAGE_NAME (running container untouched)…"
+  docker compose pull bot
+else
+  echo "==> Building new image with current base images (running container untouched)…"
+  docker compose build --pull bot
+fi
 
 if [ "$FORCE" = "1" ]; then
   echo "==> Skipping drain wait (force)."
@@ -99,7 +124,7 @@ else
 fi
 
 echo "==> Swapping to the new image…"
-docker compose up -d
+docker compose up -d bot
 
 echo "==> Waiting for container health (max ${HEALTH_WAIT_SECONDS}s)…"
 health_deadline=$(( $(date +%s) + HEALTH_WAIT_SECONDS ))
@@ -113,7 +138,7 @@ while :; do
     echo "   replacement health is '$health'; restoring $ROLLBACK_IMAGE."
     if docker image inspect "$ROLLBACK_IMAGE" >/dev/null 2>&1; then
       docker image tag "$ROLLBACK_IMAGE" "$IMAGE_NAME"
-      docker compose up -d --no-build --force-recreate
+      docker compose up -d --no-build --force-recreate bot
     fi
     exit 1
   fi
@@ -132,9 +157,6 @@ if docker image inspect "$ROLLBACK_IMAGE" >/dev/null 2>&1; then
 fi
 
 drained=0   # new container starts un-drained; nothing to undo on exit now
-
-echo "==> Pruning Docker build cache (older than 24h)…"
-docker builder prune -f --filter 'until=24h' >/dev/null 2>&1 || true
 
 echo "==> Done."
 docker ps --filter name=moomie-bot --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
