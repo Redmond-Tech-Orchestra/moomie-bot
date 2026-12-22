@@ -43,8 +43,8 @@ test('Origins proposes the historical concert rather than the same-time draft te
 
 test('a fuzzy title match can propose multiple dates in the same series', () => {
   const shakespeare = {
-    id: 'shakespeare', title: "All the World's a Song", date: '2026-07-16T19:00:00-07:00',
-    dateDisplay: ['July 16, 2026 · 7:00 PM', 'July 18, 2026 · 4:00 PM'],
+    id: 'shakespeare', title: "All the World's a Song",
+    performances: ['2026-07-16T19:00:00-07:00', '2026-07-18T16:00:00-07:00'],
   };
   const name = "All the World's a Song: Orchestral Themes Inspired by Shakespeare";
   const first = event({ id: '2', name, series_id: '20', start_utc: '2026-07-17T02:00:00Z' });

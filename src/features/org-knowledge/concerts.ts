@@ -16,7 +16,8 @@ export interface Venue {
 export interface Concert {
   id: string;
   title: string;
-  date: string;
+  performances?: string[];
+  date?: string;
   dateDisplay?: string | string[];
   venue?: string;
   venueId?: string;
@@ -35,7 +36,7 @@ export type Venues = Record<string, Venue>;
 export interface Show {
   /** Local (Pacific) calendar date, YYYY-MM-DD. */
   date: string;
-  /** Absolute start time, when the display string includes a time. */
+  /** Absolute start time, when a time is published. */
   start?: Date;
   label: string;
 }
@@ -90,12 +91,25 @@ export function localDate(instant: Date, zone = ORG_TIME_ZONE): string {
 
 const DISPLAY_RE = /([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})(?:\s*[·,@-]?\s*(\d{1,2})(?::(\d{2}))?\s*([AaPp])\.?\s*[Mm]\.?)?/;
 
-/**
- * Every show in a concert run. `dateDisplay` strings like
- * "April 3, 2027 · 4:00 PM" are authoritative for multi-show runs; `date` is
- * the fallback for the first show.
- */
+const performanceDate = new Intl.DateTimeFormat('en-US', {
+  timeZone: ORG_TIME_ZONE, year: 'numeric', month: 'long', day: 'numeric',
+});
+const performanceTime = new Intl.DateTimeFormat('en-US', {
+  timeZone: ORG_TIME_ZONE, hour: 'numeric', minute: '2-digit', hour12: true,
+});
+
+/** Every show in a concert run, preferring performances over legacy dateDisplay and date. */
 export function parseShows(concert: Concert): Show[] {
+  if (concert.performances?.length) {
+    return concert.performances.map((entry) => {
+      const date = entry.slice(0, 10);
+      const start = entry.includes('T') ? new Date(entry) : undefined;
+      const day = performanceDate.format(start ?? new Date(`${date}T12:00:00Z`));
+      const label = start ? `${day} · ${performanceTime.format(start)}` : day;
+      return { date, start, label };
+    }).sort((a, b) => a.date.localeCompare(b.date));
+  }
+
   const displays = concert.dateDisplay === undefined ? [] : Array.isArray(concert.dateDisplay) ? concert.dateDisplay : [concert.dateDisplay];
   const shows: Show[] = [];
   for (const label of displays) {

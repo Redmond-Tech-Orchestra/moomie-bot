@@ -269,10 +269,12 @@ notes; owners of the `MEMORY_ADMIN_ROLE` role (defaults to `WEB_APPROVER_ROLE`)
 can run `/memory forget <id>` or `/memory edit <id> <text>`.
 
 **Concert knowledge.** The website's `src/content/concerts.json` and
-`venues.json` are the source of truth for concert details. Chat reads them
-through the `get_concerts` tool. When a website PR that changes either file is
-merged (`pull_request` closed webhook), Moomie diffs the content before and
-after the merge and, for each changed concert:
+`venues.json` are the source of truth for concert details. Concert dates come
+from `performances` (Pacific-offset ISO start times or `YYYY-MM-DD` for dates
+without a published time), with legacy `dateDisplay` and `date` as fallbacks.
+Chat reads them through the `get_concerts` tool. When a website PR that changes
+either file is merged (`pull_request` closed webhook), Moomie diffs the content
+before and after the merge and, for each changed concert:
 
 1. Writes a managed details block into the matching issue in the
    `ROADMAP_REPO` repo (default `Roadmap`) and sets the issue's **End Date** in
