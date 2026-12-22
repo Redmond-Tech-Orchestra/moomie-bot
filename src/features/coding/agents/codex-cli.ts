@@ -8,7 +8,7 @@ import type { CodingAgent, AgentTask, AgentResult, CodingProgress, ProgressCallb
 // Resolve the codex launcher from node_modules rather than relying on PATH.
 // bin/codex.js is a Node ESM shim that selects the platform-native binary from
 // the matching @openai/codex-<platform> optional dependency, so we run it with
-// the current Node executable exactly like the Gemini agent does.
+// the current Node executable.
 const require = createRequire(import.meta.url);
 const CODEX_BIN = path.resolve(path.dirname(require.resolve('@openai/codex/package.json')), 'bin', 'codex.js');
 

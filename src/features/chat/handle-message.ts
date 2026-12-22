@@ -170,12 +170,6 @@ export async function handleChatMessage(
       prompt: message.content,
       tools: buildChatTools(toolCtx),
       stopWhen: stepCountIs(MAX_TOOL_ROUNDS),
-      // Surface the model's reasoning as a live "thinking…" trail where the
-      // provider supports it (Gemini-only option; ignored by other providers).
-      // Budget caps worst-case cost.
-      providerOptions: {
-        google: { thinkingConfig: { includeThoughts: true, thinkingBudget: 2048 } },
-      },
       onChunk: async ({ chunk }) => {
         const snap = ensureActiveRound();
         if (chunk.type === 'reasoning-delta') {
