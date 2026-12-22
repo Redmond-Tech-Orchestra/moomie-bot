@@ -5,6 +5,7 @@ import { modelFor } from '../../config.js';
 import { getModel, hasLlmKey } from '../../llm.js';
 import { createLogger } from '../../logger.js';
 import { collapseRepeatedFinalText } from './final-text.js';
+import { formatMemoryForPrompt } from '../memory/store.js';
 
 const log = createLogger('Chat');
 
@@ -117,7 +118,7 @@ export async function handleChatMessage(
     USER_ID: message.userId,
     CHANNEL_NAME: message.channelName,
     CHANNEL_ID: message.channelId,
-  });
+  }) + `\n\n${formatMemoryForPrompt()}`;
 
   // Request-scoped file collector — tools push attachments here.
   const collectedFiles: ChatFile[] = [];
