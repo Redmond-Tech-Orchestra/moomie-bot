@@ -24,6 +24,7 @@ export interface CommandContext {
   targetUserId?: string;
   targetChannelId?: string;
   attachments?: Attachment[];
+  selfPatchFeedback?: boolean;
   // Teams proactive messaging reference (serialized JSON)
   conversationRef?: string;
   // Permissions
