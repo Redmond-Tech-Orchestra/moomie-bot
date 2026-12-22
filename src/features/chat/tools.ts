@@ -20,6 +20,7 @@ import {
   updateItemDescription,
   updateItemLastMentioned,
   getOwnersForItemIds,
+  getStaleItems,
   setItemOwners,
   reassignItems,
   type TrackerItem,
@@ -49,7 +50,7 @@ export const toolDeclarations = [
         item_id: { type: 'number', description: 'Fetch this exact item ID, whatever its status' },
         event_id: { type: 'number', description: 'Filter by event ID' },
         keyword: { type: 'string', description: 'Filter items whose description contains this keyword (case-insensitive)' },
-        status: { type: 'string', enum: ['open', 'done', 'stale', 'dismissed'], description: 'Filter by status. Defaults to open.' },
+        status: { type: 'string', enum: ['open', 'done', 'stale', 'dismissed'], description: 'Filter by status. Defaults to open. "stale" returns open items with no activity for 14+ days or whose event has ended or been archived.' },
       },
     },
   },
@@ -486,7 +487,9 @@ function queryItems(args: Record<string, unknown>): string {
   const status = (args.status as string) || 'open';
 
   let items: TrackerItem[];
-  if (eventId) {
+  if (status === 'stale') {
+    items = getStaleItems().filter((i) => !eventId || i.event_id === eventId);
+  } else if (eventId) {
     items = status === 'open' ? getOpenItemsForEvent(eventId) : getItemsForEvent(eventId).filter((i) => i.status === status);
   } else {
     items = getAllOpenItems();
@@ -505,9 +508,10 @@ function queryItems(args: Record<string, unknown>): string {
   if (items.length === 0) return JSON.stringify({ items: [], message: 'No items found.' });
 
   const ownersByItem = getOwnersForItemIds(items.map((item) => item.id));
+  const staleIds = new Set(getStaleItems().map((item) => item.id));
 
   return JSON.stringify({
-    items: items.map((i) => serializeItem(i, ownersByItem)),
+    items: items.map((i) => ({ ...serializeItem(i, ownersByItem), stale: staleIds.has(i.id) })),
   });
 }
 

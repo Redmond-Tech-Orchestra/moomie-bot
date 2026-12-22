@@ -1,4 +1,5 @@
 import { getDb, registerMigration } from '../../db.js';
+import { TRACKER_SWIMLANE_DATE } from '../../config.js';
 
 // ─── Schema ──────────────────────────────────────────────────────────────────
 
@@ -135,16 +136,6 @@ registerMigration((db) => {
   const cols = (db.prepare(`SELECT name FROM pragma_table_info('items')`).all() as { name: string }[]).map((c) => c.name);
   if (!cols.includes('source_message_id')) db.exec(`ALTER TABLE items ADD COLUMN source_message_id TEXT`);
   if (!cols.includes('thread_id')) db.exec(`ALTER TABLE items ADD COLUMN thread_id TEXT`);
-});
-
-registerMigration((db) => {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS item_followups (
-      item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
-      last_sent_at TEXT NOT NULL,
-      post_event_reviewed INTEGER NOT NULL DEFAULT 0
-    )
-  `);
 });
 
 // ─── Event Queries ───────────────────────────────────────────────────────────
@@ -296,47 +287,67 @@ export function getOpenItemsForEvent(eventId: number): TrackerItem[] {
     .all(eventId) as TrackerItem[];
 }
 
-export function getStaleItems(staleDays: number = 14): TrackerItem[] {
+export const STALE_DAYS = 14;
+
+const seattleDateFormat = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+/** Today's date (YYYY-MM-DD) in Seattle, where events take place. */
+export function seattleToday(now: Date = new Date()): string {
+  return seattleDateFormat.format(now);
+}
+
+// A dated (non-swimlane) event is over once archived or once its last day is before today.
+const EVENT_ENDED_SQL = `(e.id IS NOT NULL AND COALESCE(e.date, '') != @swimlane
+  AND (e.archived = 1 OR COALESCE(e.end_date, e.date) < @today))`;
+
+/**
+ * Unresolved items that are stale: no activity for `staleDays`, or their event
+ * has ended or been archived. Computed on read; item status is not changed.
+ */
+export function getStaleItems(staleDays: number = STALE_DAYS, now: Date = new Date()): TrackerItem[] {
   return getDb()
     .prepare(`
       SELECT i.* FROM items i
-      WHERE i.status = 'open'
-        AND COALESCE(i.last_mentioned, i.created_at) <= datetime('now', ?)
-      ORDER BY i.target_date
+      LEFT JOIN events e ON i.event_id = e.id
+      WHERE i.status IN ('open', 'stale')
+        AND (
+          i.status = 'stale'
+          OR COALESCE(i.last_mentioned, i.created_at) <= datetime(@now, @window)
+          OR ${EVENT_ENDED_SQL}
+        )
+      ORDER BY i.event_id, i.target_date, i.id
     `)
-    .all(`-${staleDays} days`) as TrackerItem[];
+    .all({
+      now: now.toISOString().replace('T', ' ').slice(0, 19),
+      window: `-${staleDays} days`,
+      swimlane: TRACKER_SWIMLANE_DATE,
+      today: seattleToday(now),
+    }) as TrackerItem[];
 }
 
-export interface FollowupItem extends TrackerItem {
-  event_channel_id: string | null;
-  event_date: string | null;
-  event_archived: number | null;
-  post_event_reviewed: number | null;
-  last_sent_at: string | null;
+/** Ended or archived dated events that still have unresolved items, most recent first. */
+export function getEndedEventsWithOpenItems(now: Date = new Date()): TrackerEvent[] {
+  return getDb()
+    .prepare(`
+      SELECT e.* FROM events e
+      WHERE ${EVENT_ENDED_SQL}
+        AND EXISTS (SELECT 1 FROM items i WHERE i.event_id = e.id AND i.status IN ('open', 'stale'))
+      ORDER BY COALESCE(e.end_date, e.date) DESC, e.id DESC
+    `)
+    .all({ swimlane: TRACKER_SWIMLANE_DATE, today: seattleToday(now) }) as TrackerEvent[];
 }
 
-export function getFollowupItems(): FollowupItem[] {
-  return getDb().prepare(`
-    SELECT i.*, e.channel_id AS event_channel_id, COALESCE(e.end_date, e.date) AS event_date,
-           e.archived AS event_archived, f.post_event_reviewed, f.last_sent_at
-    FROM items i
-    LEFT JOIN events e ON i.event_id = e.id
-    LEFT JOIN item_followups f ON f.item_id = i.id
-    WHERE i.status = 'open'
-    ORDER BY i.event_id, i.id
-  `).all() as FollowupItem[];
-}
-
-export function recordItemFollowups(ids: number[], now: Date, postEvent: boolean): void {
-  const db = getDb();
-  const record = db.prepare(`
-    INSERT INTO item_followups (item_id, last_sent_at, post_event_reviewed) VALUES (?, ?, ?)
-    ON CONFLICT(item_id) DO UPDATE SET last_sent_at = excluded.last_sent_at,
-      post_event_reviewed = MAX(item_followups.post_event_reviewed, excluded.post_event_reviewed)
-  `);
-  db.transaction(() => {
-    for (const id of ids) record.run(id, now.toISOString(), Number(postEvent));
-  })();
+/** Open items on dated events whose last day is before today. */
+export function getOpenItemsForPastEvents(now: Date = new Date()): TrackerItem[] {
+  return getDb()
+    .prepare(`
+      SELECT i.* FROM items i JOIN events e ON i.event_id = e.id
+      WHERE i.status = 'open' AND e.date IS NOT NULL AND e.date != @swimlane
+        AND COALESCE(e.end_date, e.date) < @today
+    `)
+    .all({ swimlane: TRACKER_SWIMLANE_DATE, today: seattleToday(now) }) as TrackerItem[];
 }
 
 export function createItem(item: { event_id: number | null; description: string; owner_id?: string; owner_name?: string; target_date?: string; source: string; source_channel?: string; source_date?: string; source_message_id?: string }): number {

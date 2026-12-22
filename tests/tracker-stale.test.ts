@@ -3,15 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
-import { getFollowupAction } from '../src/features/tracker/followup-policy.js';
 import { findImportEventConflict, normalizeImportedOwners } from '../src/features/tracker/ingest-validation.js';
-import type { FollowupItem } from '../src/features/tracker/store.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'moomie-tracker-test-'));
 process.env.DB_PATH = path.join(tmp, 'tracker.db');
 const store = await import('../src/features/tracker/store.js');
 const { getDb } = await import('../src/db.js');
 const { referencedTrackerItemIds, resolveMergedTrackerItems } = await import('../src/features/tracker/item-references.js');
+// logger.ts and audit-store.ts import each other; under tsx, entering via logger first fails.
+await import('../src/features/admin/audit-store.js');
+const { dismissExpiredDayOfItems } = await import('../src/features/tracker/day-of-cleanup.js');
 const now = new Date('2026-12-21T17:00:00Z');
 
 after(() => {
@@ -30,35 +31,50 @@ test('new imports are not stale, old untouched imports are, and a mention refres
   assert.ok(!store.getStaleItems().some((item) => item.id === old));
 });
 
-test('post-event cleanup waits until after the final Seattle event day', () => {
+test('day-of items are dismissed silently only after the final Seattle event day', () => {
   const event = store.createEvent({ name: 'Seattle concert', date: '2026-12-19', end_date: '2026-12-20' });
-  const id = store.createItem({ event_id: event, description: 'Take a group photo', source: 'chat:meeting:bulk' });
-  const item = { ...store.getFollowupItems().find((row) => row.id === id)!, created_at: '2026-12-19 10:00:00' };
-  assert.equal(getFollowupAction(item, new Date('2026-12-21T07:59:59Z')), null);
-  assert.equal(getFollowupAction(item, new Date('2026-12-21T08:00:00Z')), 'expire');
-  assert.equal(getFollowupAction({ ...item, description: 'Print parking passes' }, now), 'expire');
-  assert.equal(getFollowupAction({ ...item, description: 'Take a group photo and share it afterward' }, now), 'review');
-  assert.equal(getFollowupAction({ ...item, description: 'Reimburse parking passes' }, now), 'review');
-  assert.equal(getFollowupAction({ ...item, target_date: '2026-12-24' }, now), 'review');
-  assert.equal(getFollowupAction({ ...item, event_archived: 1, event_date: null }, now), 'expire');
-  assert.notEqual(getFollowupAction({ ...item, event_archived: 1, event_date: '9999-12-31' }, now), 'expire');
+  const lane = store.createEvent({ name: 'Logistics', date: '9999-12-31' });
+  const add = (description: string, eventId = event, target_date?: string) =>
+    store.createItem({ event_id: eventId, description, target_date, source: 'chat:meeting:bulk' });
+  const photo = add('Take a group photo');
+  const parking = add('Print parking passes');
+  const kept = [
+    add('Take a group photo and share it afterward'),
+    add('Reimburse parking passes'),
+    add('Take a group photo', event, '2026-12-24'),
+    add('Pay the remaining invoice'),
+    add('Take a group photo', lane),
+  ];
+  const ours = (ids: number[]) => ids.filter((id) => [photo, parking, ...kept].includes(id)).sort();
+
+  assert.deepEqual(ours(dismissExpiredDayOfItems(new Date('2026-12-21T07:59:59Z'))), []);
+  assert.deepEqual(ours(dismissExpiredDayOfItems(new Date('2026-12-21T08:00:00Z'))), [photo, parking].sort());
+  assert.equal(store.getItemById(photo)?.status, 'dismissed');
+  for (const id of kept) assert.equal(store.getItemById(id)?.status, 'open');
 });
 
-test('reviewing an archived bulk item persists delivery and spaces later nudges', () => {
-  const event = store.createEvent({ name: 'Archived concert', date: '2026-12-01' });
-  store.archiveEvent(event);
-  const id = store.createItem({ event_id: event, description: 'Pay the remaining invoice', source: 'chat:meeting:bulk' });
-  getDb().prepare('UPDATE items SET created_at = ? WHERE id = ?').run('2026-12-01 10:00:00', id);
-  const lookup = (): FollowupItem => store.getFollowupItems().find((item) => item.id === id)!;
-  assert.equal(getFollowupAction(lookup(), now), 'review');
-  store.recordItemFollowups([id], now, true);
-  assert.equal(getFollowupAction(lookup(), now), null);
-  const nextWeek = new Date('2026-12-28T17:00:00Z');
-  assert.equal(getFollowupAction(lookup(), nextWeek), 'nudge');
-  assert.equal(getFollowupAction({ ...lookup(), last_mentioned: '2026-12-21 17:00:00' }, nextWeek), null);
-  store.recordItemFollowups([id], nextWeek, false);
-  assert.equal(getFollowupAction(lookup(), nextWeek), null);
-  assert.equal(lookup().post_event_reviewed, 1);
+test('items on ended or archived events surface as stale without changing status', () => {
+  const ended = store.createEvent({ name: 'Ended concert', date: '2026-11-01' });
+  const archived = store.createEvent({ name: 'Archived concert', date: '2027-03-01' });
+  store.archiveEvent(archived);
+  const upcoming = store.createEvent({ name: 'Upcoming concert', date: '2027-02-01' });
+  const lane = store.createEvent({ name: 'Marketing', date: '9999-12-31' });
+  const item = (eventId: number) => store.createItem({ event_id: eventId, description: 'Send thank-you notes', source: 'chat:meeting:bulk' });
+  const endedItem = item(ended);
+  const archivedItem = item(archived);
+  const upcomingItem = item(upcoming);
+  const laneItem = item(lane);
+
+  const staleIds = new Set(store.getStaleItems(14, now).map((row) => row.id));
+  assert.ok(staleIds.has(endedItem));
+  assert.ok(staleIds.has(archivedItem));
+  assert.ok(!staleIds.has(upcomingItem));
+  assert.ok(!staleIds.has(laneItem));
+  assert.equal(store.getItemById(endedItem)?.status, 'open');
+
+  const endedEvents = store.getEndedEventsWithOpenItems(now).map((event) => event.id);
+  assert.ok(endedEvents.includes(ended) && endedEvents.includes(archived));
+  assert.ok(!endedEvents.includes(upcoming) && !endedEvents.includes(lane));
 });
 
 test('bulk owner normalization splits people but drops speaker labels and ambiguous IDs', () => {
