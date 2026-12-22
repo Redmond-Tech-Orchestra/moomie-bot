@@ -46,6 +46,11 @@ export const GITHUB_APP_INSTALLATION_ID = process.env.GITHUB_APP_INSTALLATION_ID
 
 // Server
 export const PORT = process.env.PORT || '3000';
+// Public origin nginx serves moomie on. Used for OAuth issuer/callback URLs.
+export const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://moomie.redmondtechorchestra.org').replace(/\/+$/, '');
+// OAuth client ID of the moomie GitHub App (its client secret stays in .env as
+// GITHUB_APP_CLIENT_SECRET). Both are needed for MCP OAuth sign-in.
+export const GITHUB_APP_CLIENT_ID = process.env.GITHUB_APP_CLIENT_ID || '';
 
 // Bot permissions
 export const BOT_OWNER_ID = process.env.BOT_OWNER_ID || '127287481077989377';

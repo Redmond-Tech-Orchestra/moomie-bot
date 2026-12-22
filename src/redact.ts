@@ -23,6 +23,8 @@ const PATTERNS: Array<[RegExp, string]> = [
   [/\bgh[pousr]_[A-Za-z0-9]{20,255}\b/g, REDACTED],
   // GitHub fine-grained PAT
   [/\bgithub_pat_[A-Za-z0-9_]{20,255}\b/g, REDACTED],
+  // moomie MCP OAuth access/refresh tokens (src/features/admin/mcp-tokens.ts)
+  [/\bmcp_(?:at|rt)\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, REDACTED],
   // OpenAI (sk-..., sk-proj-..., sk-svcacct-..., sk-admin-...)
   [/\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\b/g, REDACTED],
   // Google API keys (Gemini)

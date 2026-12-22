@@ -1,6 +1,7 @@
 import type { Express, Request, Response } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { z } from 'zod';
 import {
   getActiveEvents,
@@ -17,7 +18,11 @@ import {
 } from './audit-store.js';
 import { getRecentLogs, createLogger } from '../../logger.js';
 import { redactSecrets } from '../../redact.js';
-import { isDirectLoopbackRequest } from './request-origin.js';
+import { PUBLIC_BASE_URL } from '../../config.js';
+import { appClientAuthHeader, createGitHubTokenVerifier, createMcpTokenVerifier, githubAuthDeps, requireMcpAuth, type GitHubAuthDeps } from './mcp-auth.js';
+import { GitHubOAuthProxy, mountOAuthProxyRoutes } from './mcp-oauth.js';
+import { deriveTokenKey, MoomieTokenIssuer } from './mcp-tokens.js';
+import { clientKey } from './request-origin.js';
 
 const log = createLogger('MCP');
 
@@ -117,16 +122,45 @@ function createMcpServer(): McpServer {
 /**
  * Mount MCP Streamable HTTP endpoint on an existing Express app.
  * Stateless mode — each request gets its own transport.
+ *
+ * Auth: direct loopback calls (the in-container self-patch agent) are allowed;
+ * everything else needs a moomie access token from the OAuth sign-in below
+ * (GITHUB_OWNER org admins only) or an org admin's personal access token.
+ * See docs/mcp-auth.md.
  */
-export function mountMcp(app: Express): void {
-  // Temporary lockdown until real auth lands: only direct loopback calls (the
-  // in-container coding agent) may use /mcp. Anything proxied by nginx gets 404.
-  app.all('/mcp', (req: Request, res: Response, next) => {
-    if (isDirectLoopbackRequest(req)) return next();
-    res.status(404).end();
-  });
+export function mountMcp(app: Express, github: GitHubAuthDeps = githubAuthDeps): void {
+  const resourceUrl = new URL('/mcp', PUBLIC_BASE_URL);
+  const patVerifier = createGitHubTokenVerifier(github);
+  const clientSecret = process.env.GITHUB_APP_CLIENT_SECRET;
+  const issuer = appClientAuthHeader() && clientSecret
+    ? new MoomieTokenIssuer(deriveTokenKey(process.env.MCP_TOKEN_SECRET || clientSecret), resourceUrl.href)
+    : null;
+  const verifier = createMcpTokenVerifier(issuer, patVerifier);
 
-  app.post('/mcp', async (req: Request, res: Response) => {
+  if (issuer) {
+    const provider = new GitHubOAuthProxy(github, issuer, verifier, PUBLIC_BASE_URL);
+    // Behind nginx every request arrives from the proxy, so key limits on the
+    // X-Real-IP nginx sets rather than the socket address.
+    const rateLimit = { keyGenerator: clientKey, validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false } };
+    app.use(mcpAuthRouter({
+      provider,
+      issuerUrl: new URL(PUBLIC_BASE_URL),
+      resourceServerUrl: resourceUrl,
+      resourceName: 'moomie-observer',
+      authorizationOptions: { rateLimit },
+      tokenOptions: { rateLimit },
+      clientRegistrationOptions: { rateLimit },
+      revocationOptions: { rateLimit },
+    }));
+    mountOAuthProxyRoutes(app, provider);
+    log.info('OAuth sign-in enabled for /mcp (GitHub App proxy)');
+  } else {
+    log.warn('GITHUB_APP_CLIENT_ID / GITHUB_APP_CLIENT_SECRET not set: MCP OAuth sign-in disabled; only PATs and loopback calls can reach /mcp');
+  }
+
+  const requireAuth = requireMcpAuth(verifier, getOAuthProtectedResourceMetadataUrl(resourceUrl));
+
+  app.post('/mcp', requireAuth, async (req: Request, res: Response) => {
     const mcpServer = createMcpServer();
     try {
       const transport = new StreamableHTTPServerTransport({

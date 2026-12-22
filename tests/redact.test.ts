@@ -23,6 +23,7 @@ test('redacts GitHub tokens of every prefix', () => {
     assert.equal(redactSecrets(`token=${token} end`), `token=${REDACTED} end`, prefix);
   }
   assert.equal(redactSecrets(`pat ${fake('github_pat_', 60)}`), `pat ${REDACTED}`);
+  assert.equal(redactSecrets('mcp token mcp_at.eyJ0eXAiOiJhY2Nlc3MifQ.c2lnbmF0dXJl end'), `mcp token ${REDACTED} end`);
 });
 
 test('redacts credentials in git remote URLs', () => {

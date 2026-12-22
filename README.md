@@ -265,6 +265,15 @@ before restarting the bot. Queued rows survive the restart; the timed-out job
 is failed and will not be automatically retried. Check GitHub for changes
 that may already have been pushed before retrying.
 
+### MCP observability endpoint
+
+`/mcp` serves the `moomie-observer` MCP tools (logs, audit log, items, events,
+stats). Remote access is limited to org admins: interactive clients sign in
+with GitHub and receive moomie-issued tokens, and headless agents use a
+fine-grained PAT; direct loopback calls are allowed. Logs,
+audit rows and MCP output are scrubbed of credentials (`src/redact.ts`). See
+[docs/mcp-auth.md](docs/mcp-auth.md) for setup and client configuration.
+
 ## Queue System
 
 - Max 5 jobs queued at a time
