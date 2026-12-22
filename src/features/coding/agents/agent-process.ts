@@ -9,7 +9,8 @@ export function startAgentProcess(
   options: Parameters<typeof startManagedProcess>[2],
 ) {
   let idleTimer: NodeJS.Timeout;
-  let maxTimer: NodeJS.Timeout;
+  // Assigned after the process starts but read by onStop, which may run first.
+  const timers: { max?: NodeJS.Timeout } = {};
   let stopping = false;
   const resetIdle = () => {
     if (stopping) return;
@@ -29,11 +30,11 @@ export function startAgentProcess(
     onStop() {
       stopping = true;
       clearTimeout(idleTimer);
-      clearTimeout(maxTimer);
+      clearTimeout(timers.max);
       options.onStop?.();
     },
   });
   resetIdle();
-  maxTimer = setTimeout(() => child.stop(new CodingProcessTimeout(`${name} timed out (30 minute maximum exceeded).`)), MAX_TIMEOUT);
+  timers.max = setTimeout(() => child.stop(new CodingProcessTimeout(`${name} timed out (30 minute maximum exceeded).`)), MAX_TIMEOUT);
   return { completion: child.completion, resetIdle };
 }

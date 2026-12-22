@@ -108,6 +108,10 @@ docker compose up -d bot
 npm run deploy          # Syncs files to server, rebuilds Docker container
 ```
 
+The CI workflow (`.github/workflows/ci.yml`) runs build, lint and tests on every
+pull request and checks that the Docker image builds. The deploy workflow runs
+the same checks first and only deploys if they pass.
+
 The GitHub Action builds the production image on a GitHub-hosted runner, pushes
 it to GHCR tagged with the commit SHA, then deploys that exact image to the
 server. It passes a short-lived `GITHUB_TOKEN` to the server for the pull and

@@ -31,17 +31,22 @@ export async function runWithJobDeadline<T>({
   controller.abort(new Error(reason));
   const slowStop = setTimeout(onSlowStop, stopGraceMs);
   try {
+    // Always wait for the work to stop and recover the workspace, even if onTimeout throws.
+    // Stop/recovery failures take precedence over an onTimeout error.
+    let timeoutHandlerError: { error: unknown } | undefined;
     try {
       onTimeout(reason);
-    } finally {
-      const stopped = await pending;
-      if (stopped.kind === 'error' && stopped.error instanceof UnconfirmedProcessExit) throw stopped.error;
-      try {
-        await recoverWorkspace();
-      } catch (err) {
-        throw new UnconfirmedProcessExit('Could not restore the timed-out workspace.', { cause: err });
-      }
+    } catch (error) {
+      timeoutHandlerError = { error };
     }
+    const stopped = await pending;
+    if (stopped.kind === 'error' && stopped.error instanceof UnconfirmedProcessExit) throw stopped.error;
+    try {
+      await recoverWorkspace();
+    } catch (err) {
+      throw new UnconfirmedProcessExit('Could not restore the timed-out workspace.', { cause: err });
+    }
+    if (timeoutHandlerError) throw timeoutHandlerError.error;
     return { timedOut: true };
   } finally {
     clearTimeout(slowStop);
