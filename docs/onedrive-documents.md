@@ -15,7 +15,8 @@ from the current version. Three chat tools are added when this is configured:
 - **Live, never stored.** Every question fetches the file again from Graph, so
   Moomie never repeats a stale setlist. Downloads are held in memory for the
   one tool call and discarded. Nothing is written to disk, the database or the
-  audit log. Only Moomie's own reply (which may quote the file) is posted.
+  audit log. Only Moomie's own reply (which may quote the file) is posted. The
+  only thing kept, briefly and in memory, is the list of file names for search.
 - **Read-only.** Moomie can't create, edit, move or share files. When someone
   sends her a setlist or timings in chat, she suggests saving it in the
   concert's folder (or pinning it in the event channel) instead of relying on
@@ -35,8 +36,10 @@ from the current version. Three chat tools are added when this is configured:
 Least privilege rules out a few Graph features:
 
 - Graph's drive search API doesn't support `Sites.Selected`, so
-  `search_documents` lists folders (up to 150 folders, 6 levels deep) and
-  matches names. Pass a folder to search a smaller area.
+  `search_documents` reads the library's file list with one `delta` walk
+  (a few requests even for thousands of files), keeps that list of names in
+  memory for 60 seconds, and matches names. A file uploaded in the last minute
+  may not show up in search yet, but `list_documents` always sees it.
 - Graph's `?format=pdf` conversion needs write permission for app-only callers,
   so Office files are parsed in memory by Moomie instead.
 

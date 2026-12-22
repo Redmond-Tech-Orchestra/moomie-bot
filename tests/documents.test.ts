@@ -319,6 +319,21 @@ test('graph download follows the redirect without the bearer token and enforces 
   await assert.rejects(readLimited(new Response('x', { headers: { 'content-length': '999' } }), 10), /read limit/);
 });
 
+test('graph client retries once after a dropped connection', async () => {
+  let resets = 0;
+  const { calls, fetchImpl } = mockFetch((call) => {
+    if (call.url.includes('login.microsoftonline.com')) return tokenResponse();
+    if (resets++ === 0) throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+    return Response.json({ value: [] });
+  });
+  const graph = createGraphClient(secretConfig, fetchImpl, Date.now, async () => {});
+  assert.deepEqual(await graph.getJson('/drives/x/root/children'), { value: [] });
+  assert.equal(calls.filter((c) => c.url.includes('/drives/x')).length, 2);
+
+  const alwaysDown = createGraphClient(secretConfig, async () => { throw new TypeError('fetch failed'); }, Date.now, async () => {});
+  await assert.rejects(alwaysDown.getJson('/drives/x'), /fetch failed/);
+});
+
 // ─── Tools against a fake Graph client ──────────────────────────────────────
 
 function fakeGraph(items: Record<string, unknown>, files: Record<string, Uint8Array> = {}) {
@@ -360,19 +375,41 @@ test('read_document returns a cited, truncated window of live text', async () =>
   assert.match(String(folderResult.error), /folder/);
 });
 
-test('search_documents walks folders and matches names only', async () => {
+test('search_documents matches names across the whole library from one delta walk', async () => {
+  const root = { id: 'R', name: 'root', root: {}, folder: { childCount: 2 } };
   const { graph, requested } = fakeGraph({
-    [`/drives/${DRIVE}/root/children`]: { value: [
-      { id: 'C', name: 'Concerts', folder: { childCount: 2 }, parentReference: { path: `/drives/${DRIVE}/root:` } },
-      { id: 'E', name: 'Empty', folder: { childCount: 0 }, parentReference: { path: `/drives/${DRIVE}/root:` } },
-    ] },
-    [`/drives/${DRIVE}/items/C/children`]: { value: [
-      { id: 'S', name: 'Spring setlist.xlsx', file: {}, parentReference: { path: `/drives/${DRIVE}/root:/Concerts` } },
-      { id: 'P', name: 'Program.pdf', file: {}, parentReference: { path: `/drives/${DRIVE}/root:/Concerts` } },
+    [`/drives/${DRIVE}/root/delta`]: { value: [
+      root,
+      { id: 'Y', name: '2027', folder: { childCount: 1 }, parentReference: { id: 'R' } },
+      { id: 'C', name: 'Spring Concert', folder: { childCount: 2 }, parentReference: { id: 'Y' } },
+    ], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/drives/x/root/delta?token=2' },
+    'https://graph.microsoft.com/v1.0/drives/x/root/delta': { value: [
+      { id: 'S', name: 'Spring setlist.xlsx', file: {}, parentReference: { id: 'C' } },
+      { id: 'O', name: 'Old setlist.xlsx', file: {}, parentReference: { id: 'R' } },
+      { id: 'D', name: 'Deleted setlist.xlsx', file: {}, deleted: {}, parentReference: { id: 'C' } },
     ] },
   });
-  const result = await searchDocuments({ config: secretConfig, graph }, { query: 'setlist' }) as { matches: Array<{ path: string }>; note: string };
-  assert.deepEqual(result.matches.map((m) => m.path), ['Concerts/Spring setlist.xlsx']);
-  assert.match(result.note, /names only/);
-  assert.ok(!requested.some((url) => url.includes('/items/E/')), 'empty folders are not listed');
+  const deps = { config: secretConfig, graph };
+  const all = await searchDocuments(deps, { query: 'setlist' }) as { matches: Array<{ path: string }>; note: string; total_matches: number };
+  assert.deepEqual(all.matches.map((m) => m.path), ['2027/Spring Concert/Spring setlist.xlsx', 'Old setlist.xlsx']);
+  assert.match(all.note, /names only/);
+  const scoped = await searchDocuments(deps, { query: 'setlist', folder: '/2027/' }) as { matches: Array<{ path: string }> };
+  assert.deepEqual(scoped.matches.map((m) => m.path), ['2027/Spring Concert/Spring setlist.xlsx']);
+  assert.equal(requested.length, 2, 'the name index is reused within its TTL');
+});
+
+test('drive index rebuilds paths from parent ids', () => {
+  const index = paths.indexDriveItems([
+    { id: 'R', name: 'root', root: {} },
+    { id: 'A', name: 'Concerts', folder: {}, parentReference: { id: 'R', path: '/drives/d/root:' } },
+    // Stale path after a rename: the parent id wins.
+    { id: 'B', name: 'Run of show.docx', file: {}, parentReference: { id: 'A', path: '/drives/d/root:/Old name' } },
+    // Parent not in the listing: fall back to the reported path.
+    { id: 'C', name: 'Orphan.pdf', file: {}, parentReference: { id: 'missing', path: '/drives/d/root:/Elsewhere' } },
+  ]);
+  assert.deepEqual(index.map((i) => i.path), ['Concerts', 'Concerts/Run of show.docx', 'Elsewhere/Orphan.pdf']);
+  assert.ok(paths.isWithinFolder('Concerts/Run of show.docx', 'concerts'));
+  assert.ok(!paths.isWithinFolder('Concerts', 'Concerts'));
+  assert.ok(!paths.isWithinFolder('Concerts 2/x', 'Concerts'));
+  assert.ok(paths.isWithinFolder('anything', ''));
 });

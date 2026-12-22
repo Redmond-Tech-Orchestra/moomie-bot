@@ -1,4 +1,4 @@
-import crypto from 'node:crypto';
+﻿import crypto from 'node:crypto';
 import type { DocumentsConfig } from './config.js';
 
 /**
@@ -49,12 +49,11 @@ export function createGraphClient(
       form.set('client_assertion_type', 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer');
       form.set('client_assertion', buildClientAssertion(config, tokenUrl, now()));
     }
-    const res = await fetchImpl(tokenUrl, {
+    const res = await fetchWithNetworkRetry(fetchImpl, tokenUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    }, sleep);
     const body = await res.json().catch(() => ({})) as { access_token?: string; expires_in?: number; error?: string; error_description?: string };
     if (!res.ok || !body.access_token) {
       // error_description carries AADSTS codes that explain bad secrets, missing consent, etc.
@@ -83,11 +82,10 @@ export function createGraphClient(
     const url = resolveUrl(pathOrUrl);
     for (let attempt = 0; ; attempt++) {
       const token = await getToken();
-      const res = await fetchImpl(url, {
+      const res = await fetchWithNetworkRetry(fetchImpl, url, {
         ...init,
         headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+      }, sleep);
       if (res.status === 401 && attempt === 0) {
         cached = null;
         continue;
@@ -127,12 +125,35 @@ export function createGraphClient(
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get('location');
         if (!location || !location.startsWith('https://')) throw new GraphError('download redirect was missing or not HTTPS', res.status);
-        res = await fetchImpl(location, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+        res = await fetchWithNetworkRetry(fetchImpl, location, {}, sleep);
       }
       if (!res.ok) throw await failure(res);
       return readLimited(res, maxBytes);
     },
   };
+}
+
+/**
+ * Retry network-level failures (e.g. ECONNRESET, which SharePoint sends for a
+ * few seconds when it pushes back on a busy app) with backoff. Timeouts are
+ * not retried. All calls are idempotent GETs or the token POST.
+ */
+async function fetchWithNetworkRetry(
+  fetchImpl: FetchLike,
+  url: string,
+  init: RequestInit,
+  sleep: (ms: number) => Promise<void>,
+): Promise<Response> {
+  const backoffMs = [500, 1500, 3000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetchImpl(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    } catch (err) {
+      const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      if (timedOut || attempt >= backoffMs.length) throw err;
+      await sleep(backoffMs[attempt]);
+    }
+  }
 }
 
 export async function readLimited(res: Response, maxBytes: number): Promise<Uint8Array> {
