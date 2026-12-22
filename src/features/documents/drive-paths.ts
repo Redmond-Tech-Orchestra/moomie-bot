@@ -14,6 +14,10 @@ export interface DriveItem {
   parentReference?: { path?: string; id?: string };
   folder?: { childCount?: number };
   file?: { mimeType?: string };
+  /** Present only on the library's root item (delta responses). */
+  root?: object;
+  /** Present on removed items in delta responses. */
+  deleted?: object;
 }
 
 export interface ItemSummary {
@@ -114,6 +118,54 @@ export function summarizeItem(item: DriveItem): ItemSummary {
   if (item.folder) summary.child_count = item.folder.childCount;
   else if (typeof item.size === 'number') summary.size_bytes = item.size;
   return summary;
+}
+
+/**
+ * Turn a flat drive delta listing into summaries with library-relative paths.
+ * Paths are rebuilt from parent IDs, since `parentReference.path` in delta
+ * results can be stale after a folder rename. The root and deleted items are
+ * dropped.
+ */
+export function indexDriveItems(items: DriveItem[]): ItemSummary[] {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const rootIds = new Set(items.filter((item) => item.root).map((item) => item.id));
+  const pathCache = new Map<string, string | null>();
+
+  const pathOf = (item: DriveItem, depth = 0): string | null => {
+    const cached = pathCache.get(item.id);
+    if (cached !== undefined) return cached;
+    let result: string | null;
+    const parentId = item.parentReference?.id;
+    const parent = parentId ? byId.get(parentId) : undefined;
+    if (depth > 64) result = null;
+    else if (parentId && rootIds.has(parentId)) result = item.name;
+    else if (parent && !parent.deleted) {
+      const parentPath = pathOf(parent, depth + 1);
+      result = parentPath === null ? null : `${parentPath}/${item.name}`;
+    } else {
+      const fallback = libraryPathFromParent(item.parentReference?.path);
+      result = fallback ? `${fallback}/${item.name}` : item.name;
+    }
+    pathCache.set(item.id, result);
+    return result;
+  };
+
+  const out: ItemSummary[] = [];
+  for (const item of items) {
+    if (item.root || item.deleted) continue;
+    const path = pathOf(item);
+    if (path === null) continue;
+    out.push({ ...summarizeItem(item), path });
+  }
+  return out.sort((a, b) => a.path.localeCompare(b.path, undefined, { sensitivity: 'base', numeric: true }));
+}
+
+/** True when `path` is inside `folder` (case-insensitive). `''` means the whole library. */
+export function isWithinFolder(path: string, folder: string): boolean {
+  if (!folder) return true;
+  const p = path.toLowerCase();
+  const f = folder.toLowerCase();
+  return p.startsWith(`${f}/`);
 }
 
 /** Folders first, then files, each alphabetically (case-insensitive). */
