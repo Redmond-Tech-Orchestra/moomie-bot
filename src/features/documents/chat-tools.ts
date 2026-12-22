@@ -7,8 +7,11 @@ import {
   childrenByPathUrl,
   documentKind,
   driveBasePath,
+<<<<<<< HEAD
   indexDriveItems,
   isWithinFolder,
+=======
+>>>>>>> origin/main
   ITEM_SELECT,
   itemByIdUrl,
   itemByPathUrl,
@@ -23,9 +26,14 @@ import { extractDocumentText, windowText } from './extract-text.js';
 
 /**
  * Chat tools that live-query the orchestra's SharePoint/OneDrive document
+<<<<<<< HEAD
  * library. Document contents are fetched on demand and held in memory only for
  * the current tool call. The only thing cached is a short-lived in-memory
  * index of file names for search; nothing is persisted.
+=======
+ * library. Documents are fetched on demand and held in memory only for the
+ * current tool call; nothing is cached or persisted.
+>>>>>>> origin/main
  */
 
 const log = createLogger('Documents');
@@ -35,8 +43,13 @@ const DEFAULT_READ_CHARS = 12_000;
 const MAX_READ_CHARS = 30_000;
 const LIST_LIMIT = 200;
 const SEARCH_RESULT_LIMIT = 25;
+<<<<<<< HEAD
 const NAME_INDEX_TTL_MS = 60_000;
 const NAME_INDEX_MAX_ITEMS = 50_000;
+=======
+const SEARCH_FOLDER_LIMIT = 150;
+const SEARCH_MAX_DEPTH = 6;
+>>>>>>> origin/main
 
 let status: DocumentsConfigResult | null = null;
 let client: GraphClient | null = null;
@@ -96,6 +109,7 @@ export async function listDocuments(deps: DocumentToolDeps, args: { folder?: str
   };
 }
 
+<<<<<<< HEAD
 interface DeltaPage {
   value: DriveItem[];
   '@odata.nextLink'?: string;
@@ -138,6 +152,45 @@ export async function searchDocuments(deps: DocumentToolDeps, args: { query: str
       'Matches file and folder names only, not file contents.',
       matches.length > SEARCH_RESULT_LIMIT ? `Showing the first ${SEARCH_RESULT_LIMIT}; pass a folder or more specific words to narrow it down.` : '',
       truncated ? `Only the first ${NAME_INDEX_MAX_ITEMS} items in the library were searched.` : '',
+=======
+/**
+ * Name search. Graph's drive search API does not support Sites.Selected, so
+ * this walks the folder tree breadth-first with hard limits and matches names.
+ */
+export async function searchDocuments(deps: DocumentToolDeps, args: { query: string; folder?: string }): Promise<object> {
+  const base = driveBasePath(deps.config);
+  const start = normalizeDrivePath(args.folder);
+  const matches: ItemSummary[] = [];
+  const queue: Array<{ url: string; depth: number }> = [{ url: childrenByPathUrl(base, start), depth: 0 }];
+  let foldersScanned = 0;
+  let incomplete = false;
+  while (queue.length > 0 && matches.length < SEARCH_RESULT_LIMIT) {
+    if (foldersScanned >= SEARCH_FOLDER_LIMIT) {
+      incomplete = true;
+      break;
+    }
+    const { url, depth } = queue.shift()!;
+    foldersScanned += 1;
+    const { items, more } = await listChildren(deps.graph, url, 500);
+    if (more) incomplete = true;
+    for (const item of items) {
+      if (nameMatchesQuery(item.name, args.query)) matches.push(summarizeItem(item));
+      if (item.folder && (item.folder.childCount ?? 1) > 0) {
+        if (depth + 1 < SEARCH_MAX_DEPTH) queue.push({ url: `${itemByIdUrl(base, item.id)}/children`, depth: depth + 1 });
+        else incomplete = true;
+      }
+    }
+  }
+  return {
+    query: args.query,
+    searched_folder: start || '(library root)',
+    matches: matches.slice(0, SEARCH_RESULT_LIMIT),
+    note: [
+      'Matches file and folder names only, not file contents.',
+      incomplete || matches.length >= SEARCH_RESULT_LIMIT
+        ? 'Search stopped early; pass a narrower folder or more specific words to see everything.'
+        : '',
+>>>>>>> origin/main
     ].filter(Boolean).join(' '),
   };
 }
