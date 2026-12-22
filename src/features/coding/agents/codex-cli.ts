@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { startAgentProcess } from './agent-process.js';
+import { CODEX_MODEL } from '../../../config.js';
 import { CodingProcessTimeout, UnconfirmedProcessExit } from '../managed-process.js';
 import path from 'node:path';
 import type { CodingAgent, AgentTask, AgentResult, CodingProgress, ProgressCallback } from './agent-types.js';
@@ -7,7 +8,7 @@ import type { CodingAgent, AgentTask, AgentResult, CodingProgress, ProgressCallb
 // Resolve the codex launcher from node_modules rather than relying on PATH.
 // bin/codex.js is a Node ESM shim that selects the platform-native binary from
 // the matching @openai/codex-<platform> optional dependency, so we run it with
-// the current Node executable exactly like the Gemini agent does.
+// the current Node executable.
 const require = createRequire(import.meta.url);
 const CODEX_BIN = path.resolve(path.dirname(require.resolve('@openai/codex/package.json')), 'bin', 'codex.js');
 
@@ -178,7 +179,7 @@ export class CodexAgent implements CodingAgent {
 
   private async runCodex(prompt: string, cwd: string, onProgress?: ProgressCallback, signal?: AbortSignal): Promise<string> {
     const startedAt = Date.now();
-    const model = process.env.CODEX_MODEL;
+    const model = CODEX_MODEL;
     const sandbox = process.env.CODEX_SANDBOX || 'workspace-write';
 
     // `exec -` reads the prompt from stdin (no shell-quoting issues); `--json`

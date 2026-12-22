@@ -129,6 +129,14 @@ registerMigration((db) => {
   }
 });
 
+// Source message + tracking thread so summaries can be posted where the owner
+// committed, and so tracker threads can be told apart from task threads.
+registerMigration((db) => {
+  const cols = (db.prepare(`SELECT name FROM pragma_table_info('items')`).all() as { name: string }[]).map((c) => c.name);
+  if (!cols.includes('source_message_id')) db.exec(`ALTER TABLE items ADD COLUMN source_message_id TEXT`);
+  if (!cols.includes('thread_id')) db.exec(`ALTER TABLE items ADD COLUMN thread_id TEXT`);
+});
+
 // ─── Event Queries ───────────────────────────────────────────────────────────
 
 export interface TrackerEvent {
@@ -208,7 +216,16 @@ export interface TrackerItem {
   source_channel: string | null;
   source_date: string | null;
   last_mentioned: string | null;
+  source_message_id?: string | null;
+  thread_id?: string | null;
   created_at: string;
+}
+
+/** Statuses that no longer belong on the board. */
+export const CLOSED_ITEM_STATUSES = ['done', 'dismissed'] as const;
+
+export function isClosedItemStatus(status: string | null | undefined): boolean {
+  return (CLOSED_ITEM_STATUSES as readonly string[]).includes(status ?? '');
 }
 
 export interface TrackerItemOwner {
@@ -282,15 +299,33 @@ export function getStaleItems(staleDays: number = 14): TrackerItem[] {
     .all(`-${staleDays} days`) as TrackerItem[];
 }
 
-export function createItem(item: { event_id: number | null; description: string; owner_id?: string; owner_name?: string; target_date?: string; source: string; source_channel?: string; source_date?: string }): number {
+export function createItem(item: { event_id: number | null; description: string; owner_id?: string; owner_name?: string; target_date?: string; source: string; source_channel?: string; source_date?: string; source_message_id?: string }): number {
   const result = getDb()
-    .prepare(`INSERT INTO items (event_id, description, owner_id, owner_name, target_date, source, source_channel, source_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(item.event_id, item.description, item.owner_id ?? null, item.owner_name ?? null, item.target_date ?? null, item.source, item.source_channel ?? null, item.source_date ?? null);
+    .prepare(`INSERT INTO items (event_id, description, owner_id, owner_name, target_date, source, source_channel, source_date, source_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(item.event_id, item.description, item.owner_id ?? null, item.owner_name ?? null, item.target_date ?? null, item.source, item.source_channel ?? null, item.source_date ?? null, item.source_message_id ?? null);
   return result.lastInsertRowid as number;
+}
+
+export function getItemById(id: number): TrackerItem | undefined {
+  return getDb().prepare(`SELECT * FROM items WHERE id = ?`).get(id) as TrackerItem | undefined;
 }
 
 export function markItemDone(id: number): void {
   getDb().prepare(`UPDATE items SET status = 'done' WHERE id = ?`).run(id);
+}
+
+export function markItemDismissed(id: number): void {
+  getDb().prepare(`UPDATE items SET status = 'dismissed' WHERE id = ?`).run(id);
+}
+
+export function setItemsThread(itemIds: number[], threadId: string): void {
+  const stmt = getDb().prepare(`UPDATE items SET thread_id = ? WHERE id = ?`);
+  for (const id of itemIds) stmt.run(threadId, id);
+}
+
+/** True when the thread was opened by the tracker to report items. */
+export function isTrackerThread(threadId: string): boolean {
+  return !!getDb().prepare(`SELECT 1 FROM items WHERE thread_id = ? LIMIT 1`).get(threadId);
 }
 
 export function markItemStale(id: number): void {
@@ -303,7 +338,7 @@ export function updateItemLastMentioned(id: number): void {
 
 export function getOrphanItems(): TrackerItem[] {
   return getDb()
-    .prepare(`SELECT * FROM items WHERE event_id IS NULL AND status != 'done' ORDER BY created_at`)
+    .prepare(`SELECT * FROM items WHERE event_id IS NULL AND status NOT IN ('done', 'dismissed') ORDER BY created_at`)
     .all() as TrackerItem[];
 }
 

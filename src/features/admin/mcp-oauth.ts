@@ -9,17 +9,21 @@ import type {
   OAuthTokenRevocationRequest,
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
-import { InvalidGrantError, InsufficientScopeError, ServerError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { AccessDeniedError, InvalidGrantError, InvalidTargetError, ServerError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import { GITHUB_APP_CLIENT_ID, GITHUB_OWNER } from '../../config.js';
 import { createLogger } from '../../logger.js';
-import { appClientAuthHeader, type GitHubTokenVerifier } from './mcp-auth.js';
+import { appClientAuthHeader, type GitHubAuthDeps } from './mcp-auth.js';
+import { ACCESS_TOKEN_TTL_S, sameResource, type MoomieTokenClaims, type MoomieTokenIssuer } from './mcp-tokens.js';
 
 /**
- * OAuth 2.1 authorization server for MCP clients, proxying sign-in to GitHub
- * via the moomie GitHub App. GitHub has no dynamic client registration, so
- * moomie registers MCP clients itself (in memory), shows a consent page, sends
- * the user through GitHub, and hands the resulting GitHub App user token
- * (`ghu_`) back to the client. Tokens are never stored by moomie.
+ * OAuth 2.1 authorization server for MCP clients, using GitHub sign-in (via
+ * the moomie GitHub App) only to learn who the user is. GitHub has no dynamic
+ * client registration, so moomie registers MCP clients itself (in memory),
+ * shows a consent page, and sends the user through GitHub. The resulting
+ * GitHub user token is used once to confirm an active org admin, then revoked;
+ * it is never stored or returned. Clients get moomie-signed tokens that only
+ * work against /mcp (see mcp-tokens.ts).
  */
 
 const log = createLogger('MCPOAuth');
@@ -99,7 +103,7 @@ interface IssuedCode {
   clientId: string;
   redirectUri: string;
   codeChallenge: string;
-  tokens: OAuthTokens;
+  login: string;
 }
 
 interface GitHubTokenResponse {
@@ -160,7 +164,9 @@ export class GitHubOAuthProxy implements OAuthServerProvider {
   private readonly codes = new BoundedStore<IssuedCode>(MAX_PENDING);
 
   constructor(
-    private readonly verifier: GitHubTokenVerifier,
+    private readonly github: GitHubAuthDeps,
+    private readonly tokens: MoomieTokenIssuer,
+    private readonly mcpVerifier: OAuthTokenVerifier,
     private readonly publicBaseUrl: string,
   ) {}
 
@@ -181,6 +187,10 @@ export class GitHubOAuthProxy implements OAuthServerProvider {
 
   /** Step 1: show moomie's own consent page before involving GitHub. */
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
+    if (params.resource && !sameResource(params.resource, this.tokens.audience)) {
+      redirectWithParams(res, params.redirectUri, { error: 'invalid_target', error_description: 'Unknown resource', state: params.state });
+      return;
+    }
     const pendingId = randomId();
     const consentNonce = randomId();
     const clientName = client.client_name || client.client_id;
@@ -252,21 +262,16 @@ export class GitHubOAuthProxy implements OAuthServerProvider {
       return;
     }
 
-    let tokens: OAuthTokens;
+    let login: string;
     try {
-      tokens = await this.githubTokenRequest({ code: req.query.code, redirect_uri: this.callbackUrl });
+      login = await this.identifyAdmin(req.query.code);
     } catch (err) {
-      log.error('GitHub code exchange failed:', err);
-      redirectWithParams(res, pending.redirectUri, { error: 'server_error', error_description: 'GitHub sign-in failed', state: pending.state });
-      return;
-    }
-
-    let auth: AuthInfo;
-    try {
-      auth = await this.verifier.verifyAccessToken(tokens.access_token);
-    } catch (err) {
-      const description = err instanceof InsufficientScopeError ? err.message : 'Could not verify GitHub identity';
-      redirectWithParams(res, pending.redirectUri, { error: 'access_denied', error_description: description, state: pending.state });
+      if (err instanceof AccessDeniedError) {
+        redirectWithParams(res, pending.redirectUri, { error: 'access_denied', error_description: err.message, state: pending.state });
+      } else {
+        log.error('GitHub sign-in failed:', err);
+        redirectWithParams(res, pending.redirectUri, { error: 'server_error', error_description: 'GitHub sign-in failed', state: pending.state });
+      }
       return;
     }
 
@@ -275,11 +280,30 @@ export class GitHubOAuthProxy implements OAuthServerProvider {
       clientId: pending.clientId,
       redirectUri: pending.redirectUri,
       codeChallenge: pending.codeChallenge,
-      tokens,
+      login,
       expiresAt: Date.now() + PENDING_TTL_MS,
     });
-    log.info(`Issued MCP authorization code to "${pending.clientName}" for ${String(auth.extra?.login)}`);
+    log.info(`Issued MCP authorization code to "${pending.clientName}" for ${login}`);
     redirectWithParams(res, pending.redirectUri, { code, state: pending.state });
+  }
+
+  /**
+   * Exchange GitHub's code, confirm the token belongs to this GitHub App and
+   * an active org admin, then revoke it. Returns the GitHub login.
+   */
+  private async identifyAdmin(githubCode: string): Promise<string> {
+    const githubToken = await this.githubCodeExchange(githubCode);
+    try {
+      const identity = await this.github.resolveIdentity(githubToken, 'oauth');
+      if (!identity) throw new AccessDeniedError('Could not verify GitHub identity');
+      if (!(await this.github.isOrgAdmin(identity.login))) {
+        log.warn(`Denied MCP sign-in for ${identity.login}: not an active ${GITHUB_OWNER} org admin`);
+        throw new AccessDeniedError(`${identity.login} is not an admin of ${GITHUB_OWNER}`);
+      }
+      return identity.login;
+    } finally {
+      void this.revokeGitHubToken(githubToken);
+    }
   }
 
   async challengeForAuthorizationCode(client: OAuthClientInformationFull, authorizationCode: string): Promise<string> {
@@ -293,65 +317,97 @@ export class GitHubOAuthProxy implements OAuthServerProvider {
     authorizationCode: string,
     _codeVerifier?: string,
     redirectUri?: string,
+    resource?: URL,
   ): Promise<OAuthTokens> {
     const issued = this.codes.take(authorizationCode);
     if (!issued || issued.clientId !== client.client_id) throw new InvalidGrantError('Invalid authorization code');
     if (redirectUri && redirectUri !== issued.redirectUri) throw new InvalidGrantError('redirect_uri mismatch');
-    return issued.tokens;
+    this.checkResource(resource);
+    return this.issueTokens(issued.login, client.client_id);
   }
 
-  async exchangeRefreshToken(_client: OAuthClientInformationFull, refreshToken: string): Promise<OAuthTokens> {
+  /** Rotates the refresh token and re-checks that the user is still an org admin. */
+  async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, _scopes?: string[], resource?: URL): Promise<OAuthTokens> {
+    this.checkResource(resource);
+    const claims = this.tokens.verify(refreshToken, 'refresh');
+    if (!claims || claims.cid !== client.client_id) throw new InvalidGrantError('Invalid refresh token');
+
+    // Mark used before awaiting GitHub so a concurrent replay can't also succeed.
+    this.tokens.revoke(claims);
+    let admin: boolean;
     try {
-      return await this.githubTokenRequest({ grant_type: 'refresh_token', refresh_token: refreshToken });
+      admin = await this.github.isOrgAdmin(claims.sub);
     } catch (err) {
-      if (err instanceof InvalidGrantError) throw err;
-      log.error('GitHub token refresh failed:', err);
-      throw new ServerError('GitHub token refresh failed');
+      this.tokens.unrevoke(claims.jti);
+      log.error('Org admin re-check failed during MCP token refresh:', err);
+      throw new ServerError('Could not verify org membership with GitHub');
     }
+    if (!admin) {
+      log.warn(`Refused MCP token refresh for ${claims.sub}: no longer an active ${GITHUB_OWNER} org admin`);
+      throw new InvalidGrantError(`${claims.sub} is no longer an admin of ${GITHUB_OWNER}`);
+    }
+    return this.issueTokens(claims.sub, client.client_id);
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
-    return this.verifier.verifyAccessToken(token);
+    return this.mcpVerifier.verifyAccessToken(token);
   }
 
-  async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
-    this.verifier.forget(request.token);
-    const basic = appClientAuthHeader();
-    if (!basic || !request.token.startsWith('ghu_')) return;
-    await fetch(`https://api.github.com/applications/${GITHUB_APP_CLIENT_ID}/token`, {
-      method: 'DELETE',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: basic,
-        'Content-Type': 'application/json',
-        'User-Agent': 'moomie-bot',
-      },
-      body: JSON.stringify({ access_token: request.token }),
-    }).catch((err) => log.warn('GitHub token revocation failed:', err));
+  /** Revokes moomie tokens issued to this client. Other tokens are ignored (RFC 7009). */
+  async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
+    const claims: MoomieTokenClaims | null =
+      this.tokens.verify(request.token, 'access') ?? this.tokens.verify(request.token, 'refresh');
+    if (claims && claims.cid === client.client_id) this.tokens.revoke(claims);
   }
 
-  private async githubTokenRequest(params: Record<string, string>): Promise<OAuthTokens> {
+  private issueTokens(login: string, clientId: string): OAuthTokens {
+    return {
+      access_token: this.tokens.issue('access', login, clientId).token,
+      token_type: 'bearer',
+      expires_in: ACCESS_TOKEN_TTL_S,
+      refresh_token: this.tokens.issue('refresh', login, clientId).token,
+    };
+  }
+
+  private checkResource(resource: URL | undefined): void {
+    if (resource && !sameResource(resource, this.tokens.audience)) throw new InvalidTargetError('Unknown resource');
+  }
+
+  private async githubCodeExchange(code: string): Promise<string> {
     const res = await fetch(GITHUB_TOKEN_URL, {
       method: 'POST',
       headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'moomie-bot' },
       body: new URLSearchParams({
         client_id: GITHUB_APP_CLIENT_ID,
         client_secret: process.env.GITHUB_APP_CLIENT_SECRET ?? '',
-        ...params,
+        code,
+        redirect_uri: this.callbackUrl,
       }),
     });
     if (!res.ok) throw new Error(`GitHub token endpoint returned ${res.status}`);
     const data = await res.json() as GitHubTokenResponse;
-    if (data.error === 'bad_verification_code' || data.error === 'bad_refresh_token') {
-      throw new InvalidGrantError(data.error_description || data.error);
-    }
     if (data.error || !data.access_token) throw new Error(`GitHub token endpoint error: ${data.error ?? 'no access_token'}`);
-    return {
-      access_token: data.access_token,
-      token_type: 'bearer',
-      expires_in: data.expires_in,
-      refresh_token: data.refresh_token,
-    };
+    return data.access_token;
+  }
+
+  private async revokeGitHubToken(token: string): Promise<void> {
+    const basic = appClientAuthHeader();
+    if (!basic) return;
+    try {
+      const res = await fetch(`https://api.github.com/applications/${GITHUB_APP_CLIENT_ID}/token`, {
+        method: 'DELETE',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: basic,
+          'Content-Type': 'application/json',
+          'User-Agent': 'moomie-bot',
+        },
+        body: JSON.stringify({ access_token: token }),
+      });
+      if (!res.ok && res.status !== 404) log.warn(`GitHub token revocation returned ${res.status}`);
+    } catch (err) {
+      log.warn('GitHub token revocation failed:', err);
+    }
   }
 }
 

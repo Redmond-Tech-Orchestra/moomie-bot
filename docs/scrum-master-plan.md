@@ -126,37 +126,31 @@ Moomie listens to all messages and surfaces action items **only when it detects 
 ### How It Works
 
 1. **Buffer**: Moomie listens to `messageCreate` and buffers messages in memory, grouped by channel
-2. **Trigger**: When a channel goes **quiet for 10 minutes** after a burst of **5+ non-bot messages**, the batch is sent to Gemini
-3. **Classify**: Gemini determines if there are commitments, decisions, or follow-ups worth tracking
+2. **Trigger**: When a channel goes **quiet for 10 minutes** after a burst of **5+ non-bot messages**, the batch is sent to the LLM
+3. **Classify**: The LLM determines if there are commitments, decisions, or follow-ups worth tracking
 4. **De-dupe**: Check extracted items against existing tracker (see [Item De-duplication](#item-de-duplication) below). Already-tracked items are silently dropped; near-matches are flagged.
-5. **Surface (only if actionable)**: Moomie posts a brief message in the channel with what it found **and any clarifying questions**:
+5. **Track and report (only if actionable)**: Moomie saves the items right away (no approval step) and posts a short note with the item IDs. When an item has a clear owner and source message, the note goes in a thread on that message and mentions the owner; otherwise it goes in the channel:
    ```
-   📋 I noticed some action items from this conversation:
-
-   1. @rachel — ask Joshua about November dates (for which event?)
-   2. Catering for 7/16 — needs planning (owner: @jada? or unassigned?)
-   3. Peter — group strings first week of May ✓ (→ Shakespeare)
-
-   Questions:
-   • #1: Is this for a fall concert or something else?
-   • #2: Jada, is this yours?
-
-   Reply to confirm/correct, or react ❌ to dismiss all.
+   Tracking #231 Ask Joshua about November dates, @rachel. Is this for the fall concert?
+   Already tracking this as #77: Reach out to MSR contacts for a conference room.
+   Closed #36: Chat with the strings section about sectional preference.
    ```
-5. **If nothing actionable** → Moomie says nothing. No one knows it processed anything.
+6. **If nothing actionable** → Moomie says nothing. No one knows it processed anything.
 
-### On Confirmation
+### Corrections
 
-Moomie waits for replies to resolve ambiguity before committing items to the tracker:
+Nothing waits for a reaction. People correct Moomie in plain language by replying to the note:
 
-- **Direct reply** → Moomie updates the item (e.g. "1 is for the fall concert", "2 yes that's me")
-- **✅ reaction on Moomie's message** → all items confirmed as-is, questions treated as "best guess is fine"
-- **❌ reaction** → dismissed, nothing tracked
-- **No response after 24 hours** → items with no ambiguity are auto-tracked; ambiguous items are dropped with a quiet note: "I wasn't sure about #1 and #2, so I didn't track them. Use `/track` if needed."
+- "1 is for the fall concert", "that's Jada's" → chat updates the item
+- "that's not a task", "that's a dupe" → the item is dismissed (hidden from the board, kept for history)
+- "that's not #77, track it" → chat creates the item the duplicate check skipped
+- Items Moomie wasn't sure about are still tracked; the clarifying question appears next to them so a reply can fix them
+
+In tracking threads Moomie only answers replies and @mentions, so people can discuss the task there without her chiming in.
 
 ### What Counts as Ambiguous
 
-Gemini is instructed to flag uncertainty:
+The LLM is instructed to flag uncertainty:
 - **Event unclear**: commitment made in a cross-cutting channel, multiple events are active
 - **Owner unclear**: "we need to do X" — who is "we"?
 - **Deadline unclear**: "soon" or "before the concert" — which concert?
@@ -227,7 +221,7 @@ src/features/tracker/conversation-watcher.ts
 
 - In-memory `Map<channelId, { messages: [], lastActivity: Date, timer: NodeJS.Timeout }>`
 - On each message: push to buffer, reset the 10-min quiet timer
-- When timer fires: check buffer length ≥ 5, check rate limit, call Gemini, post if actionable
+- When timer fires: check buffer length ≥ 5, check rate limit, call the LLM, post if actionable
 - On bot startup: register `messageCreate` listener (only for guild text channels, non-bot)
 
 ---
@@ -238,7 +232,7 @@ The same burst detection pipeline that finds new commitments also detects when t
 
 ### Completion Signals
 
-Gemini looks for phrases that indicate a tracked item is resolved:
+The LLM looks for phrases that indicate a tracked item is resolved:
 - **Explicit done**: "venue is booked", "tickets are live", "I sent the newsletter"
 - **Confirmed by others**: "got your email, looks good" (confirms someone completed a delivery)
 - **Outcome reported**: "Joshua said November 12 works" (resolves "ask Joshua about dates")
@@ -246,15 +240,14 @@ Gemini looks for phrases that indicate a tracked item is resolved:
 
 ### How It Works
 
-1. When a burst is processed, Gemini receives both the conversation AND the list of open items for relevant events
-2. Gemini returns `completions[]` alongside new `items[]`
+1. When a burst is processed, the LLM receives both the conversation AND the list of open items for relevant events
+2. The LLM returns `completions[]` alongside new `items[]`
 3. For each completion, Moomie fuzzy-matches against open tracker items (same event + similar description + matching owner)
-4. **Confident matches** → auto-marked as done, brief confirmation posted:
+4. **Matches** → auto-marked as done and reported in the tracking note (in a thread on the message that said it was done, when there is one):
    ```
-   ✅ Marked done: "Ask Joshua about November dates" (@rachel)
-   Evidence: "Joshua confirmed Nov 12 works" (just now in #concert-venue)
+   Closed #36: Ask Joshua about November dates.
    ```
-5. **Uncertain matches** → Moomie asks: "Did this resolve 'Ask Joshua about dates'? ✅/❌"
+   A wrong match is fixed by replying ("#36 isn't done yet").
 
 ### System Prompt Addition
 
@@ -284,7 +277,7 @@ Whenever a work item is about to be added — whether from burst extraction, `/d
 ### Matching Strategy
 
 1. **Exact match** — same owner + same description (normalized: lowercase, trimmed) → silently skip
-2. **LLM match** — Gemini receives the new item + list of open items for the same event and determines if it's a duplicate. Cheaper than semantic embeddings and handles paraphrasing naturally ("handle catering" vs "plan catering for dinner break").
+2. **LLM match** — the LLM receives the new item + list of open items for the same event and determines if it's a duplicate. Cheaper than semantic embeddings and handles paraphrasing naturally ("handle catering" vs "plan catering for dinner break").
 
 ### When a Potential Duplicate Is Detected
 
@@ -306,7 +299,7 @@ Same item? Reply "same" to skip, or "new" to track separately.
 
 | Source | De-dupe behavior |
 |--------|-----------------|
-| Burst extraction | Part of the same Gemini call — open items are in context, so Gemini avoids re-extracting them |
+| Burst extraction | Part of the same LLM call — open items are in context, so the LLM avoids re-extracting them |
 
 | Milestone templates | Exact-match on description + event_id (idempotent on restart) |
 | `/digest` extraction | Same as burst extraction |
@@ -476,10 +469,10 @@ When `/digest` or commitment extraction runs, Moomie needs to figure out which e
 ### Mapping Rules (in priority order)
 
 1. **Channel is an event channel** — messages in `#7-1618-shakespeare` → Shakespeare event (direct match via `events.channel`)
-2. **Channel mentions an event** — messages in `#concert-venue` that reference "Shakespeare" or "7/16" → mapped by Gemini
-3. **Cross-cutting channels** — `#rehearsals`, `#ticket-sales`, `#marketing`, etc. may reference multiple events. Gemini classifies each conversation thread to the relevant event(s), or "Org-wide" if no specific event.
+2. **Channel mentions an event** — messages in `#concert-venue` that reference "Shakespeare" or "7/16" → mapped by the LLM
+3. **Cross-cutting channels** — `#rehearsals`, `#ticket-sales`, `#marketing`, etc. may reference multiple events. The LLM classifies each conversation thread to the relevant event(s), or "Org-wide" if no specific event.
 
-### How Gemini Does It
+### How the LLM Does It
 
 When processing channel history, the system prompt includes:
 ```
@@ -497,7 +490,7 @@ This means conversations in `#rehearsals` about "first week of May strings" get 
 
 ---
 
-When `/digest` runs, Gemini also extracts commitments in structured form:
+When `/digest` runs, the LLM also extracts commitments in structured form:
 
 **System prompt addition:**
 ```
@@ -524,7 +517,7 @@ The extraction logic is shared as **prompts** so you can run the same analysis t
 
 | Surface | Model | Use case |
 |---------|-------|----------|
-| Moomie in Discord | Gemini Flash | Routine: burst detection, `/digest`, automatic extraction |
+| Moomie in Discord | OpenAI (models in `src/config.ts`) | Routine: burst detection, `/digest`, automatic extraction |
 | VS Code `/digest` prompt | Claude (or any Copilot model) | Deep analysis: review Moomie's extractions, process complex conversations, strategic planning |
 
 ### Files
@@ -538,14 +531,14 @@ The extraction logic is shared as **prompts** so you can run the same analysis t
 
 ### Workflow
 
-1. Moomie runs routine extraction in Discord (Gemini, cheap, automated)
+1. Moomie runs routine extraction in Discord (OpenAI, automated)
 2. When you want deeper review or Moomie's output seems off:
    - Open VS Code, type `/digest` in chat
    - Paste the conversation or Moomie's extraction
    - Claude (Opus/Sonnet) processes with the same domain knowledge but more reasoning power
 3. Use `/review-extractions` to validate Moomie's automated output before confirming
 
-This keeps the prompts as the **single source of truth** for extraction logic — Moomie's Gemini prompts and the VS Code prompts encode the same rules.
+This keeps the prompts as the **single source of truth** for extraction logic — Moomie's prompts and the VS Code prompts encode the same rules.
 
 ---
 
@@ -555,7 +548,7 @@ This keeps the prompts as the **single source of truth** for extraction logic �
 |-------|------|--------|
 | 1 | Auto event detection (channel watcher + startup sync) | Medium |
 | 2 | Event + item tables, `/events` command | Small |
-| 3 | Conversation burst watcher + Gemini extraction | Medium |
+| 3 | Conversation burst watcher + LLM extraction | Medium |
 | 4 | `/board` command (event-centric view) | Medium |
 | 5 | Milestone templates + auto-generation on event confirm | Small |
 | 6 | Enhance `/digest` with event mapping + commitment extraction | Medium |
@@ -565,7 +558,7 @@ This keeps the prompts as the **single source of truth** for extraction logic �
 ## Open Questions
 
 1. ~~**Concert channel naming**~~ — Resolved: auto-detect from Performances category, parse date from channel name, confirm in-channel before committing
-2. ~~**Commitment extraction confidence**~~ — Resolved: Moomie asks clarifying questions for ambiguous items, auto-tracks confident ones after ✅ or 24hr timeout
+2. ~~**Commitment extraction confidence**~~ — Resolved: Moomie tracks items immediately and asks clarifying questions next to ambiguous ones; corrections come by reply
 3. **Archive trigger** — when a channel moves to Archived category, auto-mark event + items as done?
 5. **Future events mentioned in chat** — if someone mentions "November concert" but no channel exists yet, should Moomie flag it as "planned but not yet created"?
 

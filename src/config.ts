@@ -1,6 +1,7 @@
 /**
  * Tracked configuration constants for the Redmond Tech Orchestra bot.
- * All values can be overridden via environment variables.
+ * Most values can be overridden via environment variables; model and LLM
+ * provider selection cannot.
  * Secrets (tokens, keys) stay in .env and are read directly via process.env.
  */
 
@@ -58,8 +59,7 @@ export const MUSIC_ADMIN_ROLE = process.env.MUSIC_ADMIN_ROLE || 'Librarian';
 // Can be a role name or a snowflake ID.
 export const WEB_APPROVER_ROLE = process.env.WEB_APPROVER_ROLE || 'moomie:web-approvers';
 
-// Coding agent
-export const CODING_AGENT = process.env.CODING_AGENT || 'codex';
+// Coding agent (Codex CLI is the only one)
 export const AGENT_WORKSPACE = process.env.AGENT_WORKSPACE || './workspace';
 
 function positiveNumber(value: string | undefined, fallback: number): number {
@@ -79,28 +79,21 @@ export const TOOL_CACHE_RETENTION_DAYS = positiveNumber(process.env.TOOL_CACHE_R
 export const EVENTBRITE_ORG_ID = process.env.EVENTBRITE_ORG_ID || '2020393260733';
 export const EVENTBRITE_DATA_DIR = process.env.EVENTBRITE_DATA_DIR || './data/eventbrite';
 
-// LLM provider selection. 'openai' (default) or 'gemini'. Each provider needs
-// its own API key in env (OPENAI_API_KEY / GEMINI_API_KEY).
-export const LLM_PROVIDER = (process.env.LLM_PROVIDER || 'openai').toLowerCase();
-
-// Role → model mapping per provider. Roles: chat (cheap/fast), extract
-// (nuanced), dedup (cheap/fast). Override any value via env.
+// Role → OpenAI model mapping. Deliberately not overridable via env: the
+// models that run in production are the ones committed here. Roles: chat
+// (fast, tool use), extract (nuanced; also Eventbrite analysis), dedup (small
+// judgment calls). Authenticates with OPENAI_API_KEY.
 export type LlmRole = 'chat' | 'extract' | 'dedup';
 
-const MODELS: Record<string, Record<LlmRole, string>> = {
-  gemini: {
-    chat: process.env.MODEL_CHAT || 'gemini-flash-latest',
-    extract: process.env.MODEL_EXTRACT || 'gemini-pro-latest',
-    dedup: process.env.MODEL_DEDUP || 'gemini-flash-latest',
-  },
-  openai: {
-    chat: process.env.OPENAI_MODEL_CHAT || 'gpt-5.4-mini',
-    extract: process.env.OPENAI_MODEL_EXTRACT || 'gpt-5.5',
-    dedup: process.env.OPENAI_MODEL_DEDUP || 'gpt-5.4-mini',
-  },
+const MODELS: Record<LlmRole, string> = {
+  chat: 'gpt-6.1-terra',
+  extract: 'gpt-6.2-sol',
+  dedup: 'gpt-6.1-terra',
 };
 
 export function modelFor(role: LlmRole): string {
-  const provider = MODELS[LLM_PROVIDER] ?? MODELS.openai;
-  return provider[role];
+  return MODELS[role];
 }
+
+// Coding-agent (Codex CLI) model, also fixed in git.
+export const CODEX_MODEL = 'gpt-6.2-sol';

@@ -19,11 +19,11 @@ backups, deploy flows, request diagrams), see the
 
 ## Automatic Features
 
-**Conversation Watcher** — Monitors all text channels. After 2 hours of silence, extracts action items, detects completions, and nudges stalled discussions via the configured LLM (`LLM_PROVIDER`: OpenAI by default, Gemini optional). Posts findings with ✅/❌ for human confirmation. Includes insert-time dedup to prevent cross-channel duplicates.
+**Conversation Watcher** — Monitors all text channels. After 2 hours of silence, extracts action items, detects completions, and nudges stalled discussions via the configured LLM (OpenAI; models fixed in `src/config.ts`). Tracks items immediately and posts a short note with their IDs, in a thread on the source message that mentions the owner when it can. People correct it by replying in plain language. Includes insert-time dedup; the note names the existing item a duplicate matched.
 
 **Event Watcher** — Auto-detects new channels in the "Performances" category, parses event names/dates, and tracks each performance channel as its own board swimlane. Categories listed in `TRACKER_SWIMLANE_CATEGORY_IDS` are tracked as aggregate ongoing swimlanes; by default these are Logistics, Marketing, Technology, and Librarians. `TRACKER_IGNORED_CHANNEL_IDS` excludes channels such as moomie-thinking and bots from category-lane attribution. Archives events when channels move to "Archived."
 
-**Website Agent** — When `/website` is used, the full pipeline runs: issue creation → coding agent (`CODING_AGENT`: Codex by default, Gemini optional) → branch + PR → user notification.
+**Website Agent** — When `/website` is used, the full pipeline runs: issue creation → coding agent (Codex CLI) → branch + PR → user notification.
 
 ## Architecture
 
@@ -62,7 +62,7 @@ GitHub webhook fires → bot verifies org membership
     ↓
 Job runner: clone repo → create branch → copy attachments → spawn coding agent
     ↓
-The agent makes changes (sandboxed by policies/agent-sandbox.toml)
+The agent makes changes inside the hardened container (see Security)
     ↓
 Git commit + push → open PR (references issue with "Fixes #N")
     ↓
@@ -74,8 +74,7 @@ Bot pings user back on the SAME platform they initiated from
 - Node.js 22+
 - A Discord Application with bot token
 - A GitHub App (recommended) or fine-grained PAT
-- A coding-agent CLI (bundled as a dependency): Codex (`@openai/codex`, default) or
-  Gemini (`@google/gemini-cli`); select via `CODING_AGENT`
+- The Codex coding-agent CLI (`@openai/codex`, bundled as a dependency)
 - Optional: Docker for containerized deployment
 
 ## Local Development
@@ -110,20 +109,25 @@ npm run deploy          # Syncs files to server, rebuilds Docker container
 npm run deploy-commands # Registers slash commands with Discord (run after adding/changing commands)
 ```
 
-The deploy script (`deploy.ps1`) SCPs project files, including `.dockerignore`,
-to the production server and runs `scripts/safe-deploy.sh`. The GitHub Action
-runs the same script after syncing `main`.
+The GitHub Action builds the production image on a GitHub-hosted runner, pushes
+it to GHCR tagged with the commit SHA, then deploys that exact image to the
+server. It passes a short-lived `GITHUB_TOKEN` to the server for the pull and
+removes the temporary Docker credentials afterward. No registry credential is
+persisted on the host. The server no longer needs to build images for the
+automated deployment.
 
-The shared deploy script pulls current base images and builds before draining,
-waits for coding jobs and chat turns, tags the running image as
+The shared deploy script pulls the prebuilt image before draining, waits for
+coding jobs and chat turns, tags the running image as
 `moomie-bot-bot:rollback`, recreates the container, and restores that image
-automatically if the health check fails.
-After a successful health check it removes the temporary rollback image so the
-previous release does not consume disk between deployments.
+automatically if the health check fails. Manual deployments through
+`deploy.ps1` still build on the server and therefore need sufficient disk space.
+The deployment refuses to start a pull when Docker has less than 5 GiB free,
+or a manual local build when it has less than 8 GiB free. It removes the
+temporary rollback image after a successful health check; Docker manages its
+build cache separately.
 
 After deploying a Node security update, verify the running version with
-`docker exec moomie-bot node --version`; pulling a tag only gets the version
-published by its image maintainer.
+`docker exec moomie-bot node --version`.
 
 Production lives at `/opt/moomie-bot` on `schemes.me`. The nginx vhost,
 TLS, daily backup cron, and broader server config are tracked in the
@@ -140,7 +144,7 @@ to be set in `.env` if you want to override them for local dev.
 
 `/app/data` and `/app/uploads` are persistent named volumes and are never
 examined or deleted by storage maintenance. `/app/workspace`, npm cache,
-Playwright browsers, and allowlisted Codex/Gemini temporary caches are
+Playwright browsers, and allowlisted Codex temporary caches are
 rebuildable container storage. Maintenance runs before repository warmup and
 every six hours; failures are logged and do not stop the bot.
 
@@ -264,8 +268,9 @@ that may already have been pushed before retrying.
 ### MCP observability endpoint
 
 `/mcp` serves the `moomie-observer` MCP tools (logs, audit log, items, events,
-stats). Remote access requires a GitHub token belonging to an org admin, via
-OAuth sign-in or a fine-grained PAT; direct loopback calls are allowed. Logs,
+stats). Remote access is limited to org admins: interactive clients sign in
+with GitHub and receive moomie-issued tokens, and headless agents use a
+fine-grained PAT; direct loopback calls are allowed. Logs,
 audit rows and MCP output are scrubbed of credentials (`src/redact.ts`). See
 [docs/mcp-auth.md](docs/mcp-auth.md) for setup and client configuration.
 
@@ -278,15 +283,15 @@ audit rows and MCP output are scrubbed of credentials (`src/redact.ts`). See
 - Attachments cleaned up after every job (success or failure)
 - `GET /status` to check queue health and any workspace pause
 
-The Linux coding runner uses Python 3 to supervise Git, npm and both agent
-CLIs. The container includes it. Outside Linux, a cancellation without
+The Linux coding runner uses Python 3 to supervise Git, npm and the Codex
+CLI. The container includes it. Outside Linux, a cancellation without
 process-tree confirmation pauses the queue rather than risking checkout reuse.
 
 ## Security
 
 - **Webhook signatures** — HMAC-SHA256 timing-safe verification
 - **Org membership gate** — Only org members can trigger the AI agent
-- **Agent sandbox** — `policies/agent-sandbox.toml` blocks destructive commands, network access, env/secret file reads
+- **Agent containment** — In production the Codex CLI runs with `CODEX_SANDBOX=danger-full-access` inside the bot container, which runs as non-root with all capabilities dropped and `no-new-privileges`; the container is the boundary. Outside Docker, Codex's own `workspace-write` sandbox applies by default
 - **No shell injection** — Git and agent commands are launched with argument arrays, without a shell
 - **Adapter isolation** — ESLint prevents features from bypassing platform abstractions
 

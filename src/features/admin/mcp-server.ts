@@ -19,8 +19,9 @@ import {
 import { getRecentLogs, createLogger } from '../../logger.js';
 import { redactSecrets } from '../../redact.js';
 import { PUBLIC_BASE_URL } from '../../config.js';
-import { appClientAuthHeader, createGitHubTokenVerifier, githubAuthDeps, requireMcpAuth } from './mcp-auth.js';
+import { appClientAuthHeader, createGitHubTokenVerifier, createMcpTokenVerifier, githubAuthDeps, requireMcpAuth, type GitHubAuthDeps } from './mcp-auth.js';
 import { GitHubOAuthProxy, mountOAuthProxyRoutes } from './mcp-oauth.js';
+import { deriveTokenKey, MoomieTokenIssuer } from './mcp-tokens.js';
 import { clientKey } from './request-origin.js';
 
 const log = createLogger('MCP');
@@ -123,15 +124,21 @@ function createMcpServer(): McpServer {
  * Stateless mode — each request gets its own transport.
  *
  * Auth: direct loopback calls (the in-container self-patch agent) are allowed;
- * everything else needs a GitHub token for a GITHUB_OWNER org admin, obtained
- * via the OAuth sign-in below or a personal access token. See docs/mcp-auth.md.
+ * everything else needs a moomie access token from the OAuth sign-in below
+ * (GITHUB_OWNER org admins only) or an org admin's personal access token.
+ * See docs/mcp-auth.md.
  */
-export function mountMcp(app: Express): void {
+export function mountMcp(app: Express, github: GitHubAuthDeps = githubAuthDeps): void {
   const resourceUrl = new URL('/mcp', PUBLIC_BASE_URL);
-  const verifier = createGitHubTokenVerifier(githubAuthDeps);
+  const patVerifier = createGitHubTokenVerifier(github);
+  const clientSecret = process.env.GITHUB_APP_CLIENT_SECRET;
+  const issuer = appClientAuthHeader() && clientSecret
+    ? new MoomieTokenIssuer(deriveTokenKey(process.env.MCP_TOKEN_SECRET || clientSecret), resourceUrl.href)
+    : null;
+  const verifier = createMcpTokenVerifier(issuer, patVerifier);
 
-  if (appClientAuthHeader()) {
-    const provider = new GitHubOAuthProxy(verifier, PUBLIC_BASE_URL);
+  if (issuer) {
+    const provider = new GitHubOAuthProxy(github, issuer, verifier, PUBLIC_BASE_URL);
     // Behind nginx every request arrives from the proxy, so key limits on the
     // X-Real-IP nginx sets rather than the socket address.
     const rateLimit = { keyGenerator: clientKey, validate: { xForwardedForHeader: false, keyGeneratorIpFallback: false } };

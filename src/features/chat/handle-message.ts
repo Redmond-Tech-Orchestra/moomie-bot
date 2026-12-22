@@ -4,6 +4,7 @@ import { buildChatTools, type ChatFile } from './tools.js';
 import { modelFor } from '../../config.js';
 import { getModel, hasLlmKey } from '../../llm.js';
 import { createLogger } from '../../logger.js';
+import { collapseRepeatedFinalText } from './final-text.js';
 
 const log = createLogger('Chat');
 
@@ -170,12 +171,6 @@ export async function handleChatMessage(
       prompt: message.content,
       tools: buildChatTools(toolCtx),
       stopWhen: stepCountIs(MAX_TOOL_ROUNDS),
-      // Surface the model's reasoning as a live "thinking…" trail where the
-      // provider supports it (Gemini-only option; ignored by other providers).
-      // Budget caps worst-case cost.
-      providerOptions: {
-        google: { thinkingConfig: { includeThoughts: true, thinkingBudget: 2048 } },
-      },
       onChunk: async ({ chunk }) => {
         const snap = ensureActiveRound();
         if (chunk.type === 'reasoning-delta') {
@@ -230,7 +225,8 @@ export async function handleChatMessage(
       },
     });
 
-    const reply = (await result.text).trim() || 'Moo.';
+    const rawReply = (await result.text).trim() || 'Moo.';
+    const reply = collapseRepeatedFinalText(rawReply) || 'Moo.';
     const toolSummary = toolsUsed.length > 0 ? ` [tools: ${toolsUsed.join(', ')}]` : '';
     const fileSummary = collectedFiles.length > 0 ? ` [files: ${collectedFiles.map((f) => f.name).join(', ')}]` : '';
     auditChat(reply.slice(0, 500) + toolSummary + fileSummary);

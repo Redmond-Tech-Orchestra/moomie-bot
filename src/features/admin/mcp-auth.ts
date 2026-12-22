@@ -12,15 +12,17 @@ import { getOctokit } from '../coding/github-client.js';
 import { GITHUB_APP_CLIENT_ID, GITHUB_OWNER } from '../../config.js';
 import { createLogger } from '../../logger.js';
 import { isDirectLoopbackRequest } from './request-origin.js';
+import { isMoomieAccessToken, type MoomieTokenIssuer } from './mcp-tokens.js';
 
 /**
- * MCP authorization: GitHub is the only credential authority. A bearer token
- * is accepted if it is either
- *  - a GitHub App user token (`ghu_`) issued to moomie's own GitHub App (the
- *    MCP OAuth flow hands these out), or
+ * MCP authorization. A bearer token for /mcp is accepted if it is either
+ *  - a moomie access token (`mcp_at.`) from the MCP OAuth flow, which moomie
+ *    signs itself after GitHub sign-in confirmed an org admin (mcp-tokens.ts), or
  *  - a personal access token (`github_pat_` / `ghp_`) for headless agents,
- * and the GitHub user behind it is an active admin of the org. Nothing is
- * persisted; results are cached in memory keyed by a hash of the token.
+ *    whose GitHub user is an active admin of the org.
+ * GitHub App user tokens (`ghu_`) are rejected: they carry the app's repo
+ * permissions and must never be handed to or accepted from MCP clients.
+ * Nothing is persisted; PAT results are cached in memory keyed by a hash.
  */
 
 const log = createLogger('MCPAuth');
@@ -98,7 +100,8 @@ export function createGitHubTokenVerifier(deps: GitHubAuthDeps): GitHubTokenVeri
       cache.delete(key);
 
       const kind = classifyToken(token);
-      if (!kind) throw new InvalidTokenError('Expected a GitHub user token or personal access token');
+      if (!kind) throw new InvalidTokenError('Expected a moomie MCP token or a GitHub personal access token');
+      if (kind !== 'pat') throw new InvalidTokenError('GitHub App user tokens are not accepted; sign in through the MCP OAuth flow');
       if (!takeLookupBudget()) throw new InvalidTokenError('Too many token verifications; retry shortly');
 
       let identity: GitHubIdentity | null;
@@ -126,7 +129,7 @@ export function createGitHubTokenVerifier(deps: GitHubAuthDeps): GitHubTokenVeri
       const expiresAtMs = now() + POSITIVE_TTL_MS;
       const auth: AuthInfo = {
         token,
-        clientId: kind === 'oauth' ? 'github-app-user' : 'github-pat',
+        clientId: 'github-pat',
         scopes: [],
         expiresAt: Math.floor(expiresAtMs / 1000),
         extra: { login: identity.login, kind },
@@ -134,6 +137,25 @@ export function createGitHubTokenVerifier(deps: GitHubAuthDeps): GitHubTokenVeri
       remember(key, { expiresAt: expiresAtMs, auth });
       log.info(`Authorized MCP client ${identity.login} (${kind})`);
       return auth;
+    },
+  };
+}
+
+/** /mcp verifier: moomie access tokens (when OAuth is enabled) or GitHub PATs. */
+export function createMcpTokenVerifier(issuer: MoomieTokenIssuer | null, patVerifier: OAuthTokenVerifier): OAuthTokenVerifier {
+  return {
+    async verifyAccessToken(token: string): Promise<AuthInfo> {
+      if (!isMoomieAccessToken(token)) return patVerifier.verifyAccessToken(token);
+      const claims = issuer?.verify(token, 'access');
+      if (!claims) throw new InvalidTokenError('Invalid or expired MCP access token');
+      return {
+        token,
+        clientId: claims.cid,
+        scopes: [],
+        expiresAt: claims.exp,
+        resource: new URL(claims.aud),
+        extra: { login: claims.sub, kind: 'oauth' },
+      };
     },
   };
 }
@@ -203,7 +225,7 @@ export const githubAuthDeps: GitHubAuthDeps = {
 
 /**
  * Gate `/mcp`: direct loopback calls (the in-container self-patch agent) pass;
- * everything else needs a GitHub bearer token for an org admin. 401 responses
+ * everything else needs a moomie access token or an org admin's PAT. 401 responses
  * point clients at the protected resource metadata so they can start OAuth.
  */
 export function requireMcpAuth(verifier: OAuthTokenVerifier, resourceMetadataUrl: string): RequestHandler {
