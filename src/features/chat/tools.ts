@@ -31,6 +31,7 @@ import { executeFeedback } from '../feedback/handle-command.js';
 import { syncArchive } from '../eventbrite/sync.js';
 import { getLiveSales } from '../eventbrite/live.js';
 import { analyze as analyzeEventbrite } from '../eventbrite/analyze.js';
+import { calculateEventbrite, eventbriteCalculationSchema } from '../eventbrite/calculate.js';
 import { executeWebsiteUpdate } from '../website/handle-command.js';
 import { createLogger } from '../../logger.js';
 
@@ -283,14 +284,18 @@ export const toolDeclarations = [
     },
   },
   {
+    name: 'calculate_eventbrite',
+    description: 'Required fixed calculator for Eventbrite forecasts, sellout projections, sales pace or velocity, historical check-in/no-show rates, and ticket targets based on seat capacity and expected turnout. Use its result instead of deriving the numbers yourself or asking the exploratory analyst. Supports PNG charts for projections and sales pace.',
+  },
+  {
     name: 'analyze_eventbrite',
-    description: 'Hand off a data-analysis question about Eventbrite data to a stronger model that will write and run Python (pandas/numpy) against archived JSON plus freshly captured read-only snapshots of active events. Use for: per-ticket-class breakdowns, affiliate/source analysis, registration pace by day, check-in / no-show rates, registration vs attendance comparisons, refund rates, revenue trends, growth over time, multi-event aggregates, ranking events by any metric, or anything beyond a one-shot lookup. Prefer this over scrolling Discord channels when the question is about concerts, tickets, attendees, sources, affiliates, or sales. Use sync_eventbrite_archive first when asking about past events that may not be archived yet. Returns the final answer plus the code that was run.',
+    description: 'Explore Eventbrite questions not handled by calculate_eventbrite, such as traffic sources, refund rates, revenue trends, check-in timing, and custom breakdowns. Writes and runs Python against archived JSON and fresh read-only snapshots. Do not use for projections, sales pace, check-in/no-show rates, or oversell targets. Use sync_eventbrite_archive first when asking about past events that may not be archived yet.',
     parameters: {
       type: 'object',
       properties: {
         question: { type: 'string', description: 'The analytical question, in plain English.' },
         context: { type: 'string', description: 'Optional extra context from the conversation that the analyst should know (e.g. specific event IDs or filters the user mentioned).' },
-        playbook: { type: 'string', enum: ['sales_health_check', 'traffic_conversion_analysis', 'source_gap_analysis', 'capacity_projection', 'weekday_venue_hypothesis_analysis'], description: 'Optional analysis playbook to steer common Eventbrite analyses.' },
+        playbook: { type: 'string', enum: ['sales_health_check', 'traffic_conversion_analysis', 'source_gap_analysis', 'weekday_venue_hypothesis_analysis'], description: 'Optional analysis playbook to steer common Eventbrite analyses.' },
       },
       required: ['question'],
     },
@@ -336,6 +341,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     case 'submit_feedback': return submitFeedbackTool(args, ctx);
     case 'sync_eventbrite_archive': return syncEventbriteArchiveTool(args);
     case 'get_eventbrite_live_sales': return getEventbriteLiveSalesTool(args);
+    case 'calculate_eventbrite': return calculateEventbrite(args, ctx.files);
     case 'analyze_eventbrite': return analyzeEventbriteTool(args, ctx);
     default: return JSON.stringify({ error: `Unknown tool: ${name}` });
   }
@@ -438,10 +444,11 @@ const toolSchemas: Record<string, z.ZodTypeAny> = {
   get_eventbrite_live_sales: z.object({
     event_id: z.string().optional().describe('Eventbrite event ID. Omit to get all active events.'),
   }),
+  calculate_eventbrite: eventbriteCalculationSchema,
   analyze_eventbrite: z.object({
     question: z.string().describe('The analytical question, in plain English.'),
     context: z.string().optional().describe('Optional extra context from the conversation that the analyst should know (e.g. specific event IDs or filters the user mentioned).'),
-    playbook: z.enum(['sales_health_check', 'traffic_conversion_analysis', 'source_gap_analysis', 'capacity_projection', 'weekday_venue_hypothesis_analysis']).optional().describe('Optional analysis playbook to steer common Eventbrite analyses.'),
+    playbook: z.enum(['sales_health_check', 'traffic_conversion_analysis', 'source_gap_analysis', 'weekday_venue_hypothesis_analysis']).optional().describe('Optional analysis playbook to steer common Eventbrite analyses.'),
   }),
 };
 

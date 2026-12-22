@@ -445,11 +445,23 @@ Known interpretation caveats:
 
 ### Capacity / No-Show Planning
 
+In chat, `calculate_eventbrite` handles standard sales projections, sales pace,
+attendance rates, and ticket targets without generating Python. Named-tier
+projections keep class IDs separate per date and match historical tiers by name,
+bucket, price, and currency. They report unavailable estimates when no matching
+historical tier has sales at the same lead time.
+
 Inputs:
 
 - venue capacity
 - target fill percentage
 - historical show rates by ticket bucket
+
+The oversell calculator rounds the fill target up to a whole seat, then rounds
+up again after dividing by the historical check-in rate. It pools door scans and
+active registrations from settled concert dates, using non-ADA free tickets for
+GA. The result is a total registration target based on expected turnout, not a
+guarantee or a change to venue limits.
 
 For the current RPAC / Redmond High context:
 
