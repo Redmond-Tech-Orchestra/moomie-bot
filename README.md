@@ -28,6 +28,8 @@ backups, deploy flows, request diagrams), see the
 
 **Website Agent** — When `/website` is used, the full pipeline runs: issue creation → coding agent (Codex CLI) → branch + PR → user notification.
 
+**Concert documents (optional)**: Moomie can list, search and read files in one SharePoint/OneDrive document library (setlists, run-of-show, rehearsal timings) through Microsoft Graph. Access is read-only, app-only and limited to the one site or library an admin grants. Files are fetched live on every question and never stored. Setup: [docs/onedrive-documents.md](docs/onedrive-documents.md).
+
 ## Architecture
 
 ```
