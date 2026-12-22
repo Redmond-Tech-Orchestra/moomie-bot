@@ -303,6 +303,19 @@ Permissions an admin must grant (each step reports a clear failure otherwise):
 - Discord bot role: **Pin Messages** (or Manage Messages) in performance
   channels.
 
+### Daily ticket sales cards
+
+With `EVENTBRITE_PRIVATE_TOKEN` configured, Moomie keeps a separate **Ticket
+sales** pin in each matched concert's orchestra Discord channel. It refreshes
+around 8:00 a.m. Pacific, or catches up at startup if that day's run is missing.
+The card shows sold and capacity by tier, gross, 1-day and 7-day registrations,
+the `/sales-report` projection, and a 30-day sales chart. A slowdown is noted
+on the card only. The last update after the concert is marked final.
+
+Moomie posts only to create or replace a missing card. All other updates edit
+the same message without mentions, reminders, or DMs. If the bot lacks **Pin
+Messages**, it logs the issue and keeps updating the unpinned card.
+
 ## Admin
 
 Queue health is available locally:
