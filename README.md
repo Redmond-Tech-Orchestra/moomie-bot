@@ -23,6 +23,8 @@ backups, deploy flows, request diagrams), see the
 
 **Event Watcher** — Auto-detects new channels in the "Performances" category, parses event names/dates, and tracks each performance channel as its own board swimlane. Categories listed in `TRACKER_SWIMLANE_CATEGORY_IDS` are tracked as aggregate ongoing swimlanes; by default these are Logistics, Marketing, Technology, and Librarians. `TRACKER_IGNORED_CHANNEL_IDS` excludes channels such as moomie-thinking and bots from category-lane attribution. Archives events when channels move to "Archived."
 
+**Tracker follow-ups:** After the last event date in Seattle, Moomie dismisses clearly day-of tasks that no longer apply. For other tasks linked to ended or archived events, Moomie asks owners to select **Done** or **Keep open** in the event channel. If that channel is unavailable, the bot tries the original channel or DMs known owners. Open items, including meeting-note imports, are eligible for a nudge after two weeks without activity, at most once per week per item.
+
 **Website Agent** — When `/website` is used, the full pipeline runs: issue creation → coding agent (Codex CLI) → branch + PR → user notification.
 
 ## Architecture
@@ -248,6 +250,8 @@ return the checkout to the intended branch after recovery.
 5. Events: **Issues**, **Pull requests**
 
 The bot triggers on the `moomie-bot` label being added to an issue. Only org members can trigger the agent.
+
+To resolve a tracker item when a PR merges into the default branch of an organization repository, put `tracker item #123` in the PR title or body. Bare `#123` is a GitHub reference and does not resolve a tracker item. This only applies to signed merge webhooks received after deployment; it does not scan past PRs.
 
 ## Admin
 

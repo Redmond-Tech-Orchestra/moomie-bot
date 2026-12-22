@@ -16,6 +16,7 @@ import { registerConversationWatcher } from '../features/tracker/conversation-wa
 import { isTrackerThread } from '../features/tracker/store.js';
 import { isTrackingMessage } from '../features/tracker/tracking-summary.js';
 import { isBoardSelect, handleBoardSelect } from '../features/tracker/board-interactions.js';
+import { isFollowupSelect, handleFollowupSelect, startTrackerFollowups } from '../features/tracker/followup-service.js';
 import { handleChatMessage } from '../features/chat/handle-message.js';
 import type { ChatProgress } from '../features/chat/handle-message.js';
 import { renderLive, renderTrail, isInteresting } from '../features/chat/progress-render.js';
@@ -145,6 +146,7 @@ export async function startDiscord(): Promise<void> {
     registerChannelWatcher(client);
     registerConversationWatcher(client);
     await syncEvents(client);
+    startTrackerFollowups(client);
   });
 
   client.on('interactionCreate', async (interaction) => {
@@ -159,13 +161,15 @@ export async function startDiscord(): Promise<void> {
 
     // Route component interactions (select menus, buttons) to their owners.
     if (interaction.isStringSelectMenu()) {
-      if (isBoardSelect(interaction.customId)) {
+      const handler = isBoardSelect(interaction.customId) ? handleBoardSelect
+        : isFollowupSelect(interaction.customId) ? handleFollowupSelect : null;
+      if (handler) {
         try {
-          await handleBoardSelect(interaction);
+          await handler(interaction);
         } catch (err) {
-          log.error('Board select handler failed:', err);
+          log.error('Tracker select handler failed:', err);
           if (!interaction.replied) {
-            await interaction.reply({ content: 'Something went wrong applying that change.', ephemeral: true });
+            await interaction.reply({ content: 'Something went wrong applying that change.', ephemeral: interaction.inGuild() });
           }
         }
       }

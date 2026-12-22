@@ -137,6 +137,16 @@ registerMigration((db) => {
   if (!cols.includes('thread_id')) db.exec(`ALTER TABLE items ADD COLUMN thread_id TEXT`);
 });
 
+registerMigration((db) => {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS item_followups (
+      item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+      last_sent_at TEXT NOT NULL,
+      post_event_reviewed INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+});
+
 // ─── Event Queries ───────────────────────────────────────────────────────────
 
 export interface TrackerEvent {
@@ -290,13 +300,43 @@ export function getStaleItems(staleDays: number = 14): TrackerItem[] {
   return getDb()
     .prepare(`
       SELECT i.* FROM items i
-      JOIN events e ON i.event_id = e.id
       WHERE i.status = 'open'
-        AND e.archived = 0
-        AND (i.last_mentioned IS NULL OR i.last_mentioned < datetime('now', ?))
+        AND COALESCE(i.last_mentioned, i.created_at) <= datetime('now', ?)
       ORDER BY i.target_date
     `)
     .all(`-${staleDays} days`) as TrackerItem[];
+}
+
+export interface FollowupItem extends TrackerItem {
+  event_channel_id: string | null;
+  event_date: string | null;
+  event_archived: number | null;
+  post_event_reviewed: number | null;
+  last_sent_at: string | null;
+}
+
+export function getFollowupItems(): FollowupItem[] {
+  return getDb().prepare(`
+    SELECT i.*, e.channel_id AS event_channel_id, COALESCE(e.end_date, e.date) AS event_date,
+           e.archived AS event_archived, f.post_event_reviewed, f.last_sent_at
+    FROM items i
+    LEFT JOIN events e ON i.event_id = e.id
+    LEFT JOIN item_followups f ON f.item_id = i.id
+    WHERE i.status = 'open'
+    ORDER BY i.event_id, i.id
+  `).all() as FollowupItem[];
+}
+
+export function recordItemFollowups(ids: number[], now: Date, postEvent: boolean): void {
+  const db = getDb();
+  const record = db.prepare(`
+    INSERT INTO item_followups (item_id, last_sent_at, post_event_reviewed) VALUES (?, ?, ?)
+    ON CONFLICT(item_id) DO UPDATE SET last_sent_at = excluded.last_sent_at,
+      post_event_reviewed = MAX(item_followups.post_event_reviewed, excluded.post_event_reviewed)
+  `);
+  db.transaction(() => {
+    for (const id of ids) record.run(id, now.toISOString(), Number(postEvent));
+  })();
 }
 
 export function createItem(item: { event_id: number | null; description: string; owner_id?: string; owner_name?: string; target_date?: string; source: string; source_channel?: string; source_date?: string; source_message_id?: string }): number {
@@ -311,7 +351,7 @@ export function getItemById(id: number): TrackerItem | undefined {
 }
 
 export function markItemDone(id: number): void {
-  getDb().prepare(`UPDATE items SET status = 'done' WHERE id = ?`).run(id);
+  getDb().prepare(`UPDATE items SET status = 'done', last_mentioned = datetime('now') WHERE id = ?`).run(id);
 }
 
 export function markItemDismissed(id: number): void {
@@ -328,12 +368,20 @@ export function isTrackerThread(threadId: string): boolean {
   return !!getDb().prepare(`SELECT 1 FROM items WHERE thread_id = ? LIMIT 1`).get(threadId);
 }
 
+export function getOpenItemIdsForThread(threadId: string): number[] {
+  return getDb().prepare(`SELECT id FROM items WHERE thread_id = ? AND status = 'open'`)
+    .pluck().all(threadId) as number[];
+}
+
 export function markItemStale(id: number): void {
   getDb().prepare(`UPDATE items SET status = 'stale' WHERE id = ?`).run(id);
 }
 
 export function updateItemLastMentioned(id: number): void {
-  getDb().prepare(`UPDATE items SET last_mentioned = datetime('now') WHERE id = ?`).run(id);
+  getDb().prepare(`
+    UPDATE items SET last_mentioned = datetime('now'), status = CASE WHEN status = 'stale' THEN 'open' ELSE status END
+    WHERE id = ? AND status NOT IN ('done', 'dismissed')
+  `).run(id);
 }
 
 export function getOrphanItems(): TrackerItem[] {
