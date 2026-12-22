@@ -16,7 +16,9 @@ export {
   ActionRowBuilder,
   ChannelType,
   ComponentType,
+  DiscordAPIError,
   MessageFlags,
+  RESTJSONErrorCodes,
   StringSelectMenuBuilder,
 } from 'discord.js';
 export type {
@@ -28,6 +30,7 @@ export type {
   Guild,
   GuildMember,
   Message,
+  MessageMentionOptions,
   StringSelectMenuComponent,
   StringSelectMenuInteraction,
   TextChannel,

@@ -1075,7 +1075,10 @@ def chart_sales_projection(spec, comparables=None, buckets=None, days=60, as_of=
 
 def daily_sales(spec, days=30, as_of=None, data_dir=None):
     """Registrations per local day by bucket, for the days leading up to as_of (or the concert)."""
-    c = concert(spec, data_dir)
+    return _daily_sales(concert(spec, data_dir), days, as_of, data_dir)
+
+
+def _daily_sales(c, days, as_of, data_dir):
     as_of_dt = _concert_as_of(c, as_of, data_dir)
     end_day = to_local(min(as_of_dt, max(event_start(e, data_dir) for e in c["event_ids"])), c["event_ids"][0], data_dir).date()
     first_day = end_day - timedelta(days=days - 1)
@@ -1094,11 +1097,14 @@ def daily_sales(spec, days=30, as_of=None, data_dir=None):
 
 def chart_daily_sales(spec, days=30, as_of=None, filename=None, data_dir=None):
     """Standard daily sales chart: stacked bars per local day, fixed bucket colors."""
+    return _chart_daily_sales(concert(spec, data_dir), days, as_of, filename, data_dir)
+
+
+def _chart_daily_sales(c, days, as_of, filename, data_dir):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    data = daily_sales(spec, days, as_of, data_dir)
-    c = concert(spec, data_dir)
+    data = _daily_sales(c, days, as_of, data_dir)
     fig, ax = plt.subplots(1, 1, figsize=(10, 4.2))
     xs = list(range(len(data["days"])))
     bottom = [0] * len(xs)
@@ -1117,6 +1123,33 @@ def chart_daily_sales(spec, days=30, as_of=None, filename=None, data_dir=None):
     _finish_figure(fig, f"Daily ticket sales: {c['label']}",
                    f"Active registrations by Pacific-time day, last {days} days. Data as of {when}.", filename)
     return {"file": filename, "daily": data}
+
+
+def sales_card(ids, label, final, data_dir=None):
+    """Rolling registration counts and the same projection and daily chart as sales_report."""
+    c = {"label": label, "event_ids": ids}
+    as_of = _concert_as_of(c, None, data_dir)
+    pace_end = min(as_of, max(utc(event(e, data_dir)["end"]["utc"]) for e in ids)) if final else as_of
+    created = [dt for row, _, _, _ in _concert_rows(c, as_of, data_dir)
+               if (dt := utc(row.get("created"))) and dt <= pace_end]
+    last_day = sum(dt > pace_end - timedelta(days=1) for dt in created)
+    last_week = sum(dt > pace_end - timedelta(days=7) for dt in created)
+    prior_week = sum(pace_end - timedelta(days=8) < dt <= pace_end - timedelta(days=1) for dt in created)
+
+    projections = []
+    if not final:
+        for eid in dict((series_id_for(e, data_dir), e) for e in ids).values():
+            comps = default_comparables(eid, data_dir=data_dir)
+            for entry in sales_projection(eid, comps, data_dir=data_dir)["buckets"].values():
+                if entry["event_ids"][0] in ids and entry.get("mid") is not None:
+                    projections.append({k: entry[k] for k in ("event_ids", "bucket", "mid", "low", "high")})
+    gross = {
+        e: round(sum(b["gross"] for b in ticket_bucket_summary(e, cutoff=resolve_as_of(e, None, data_dir), data_dir=data_dir).values()), 2)
+        for e in ids
+    }
+    _chart_daily_sales(c, 30, None, "sales-pace.png", data_dir)
+    return {"last_day": last_day, "last_week": last_week, "prior_week": prior_week,
+            "gross": gross, "projections": projections, "as_of": as_of.isoformat()}
 
 
 # ─── Sources / affiliates ────────────────────────────────────────────────────

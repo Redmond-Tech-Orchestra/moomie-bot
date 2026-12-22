@@ -164,7 +164,7 @@ function buildContext(interaction: ChatInputCommandInteraction, overrides?: { ta
   };
 }
 
-export async function startDiscord(): Promise<void> {
+export async function startDiscord(afterTrackerSync: () => void): Promise<void> {
   // Load command definitions (for validation that commands are registered)
   await loadCommands();
 
@@ -178,6 +178,7 @@ export async function startDiscord(): Promise<void> {
     registerChannelWatcher(client);
     registerConversationWatcher(client);
     await syncEvents(client);
+    afterTrackerSync();
   });
 
   client.on('guildCreate', (guild) => { void leaveIfForeign(guild); });

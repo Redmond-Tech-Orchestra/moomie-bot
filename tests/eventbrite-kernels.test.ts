@@ -68,10 +68,10 @@ function writeEvent(root: string, id: string, start: { utc: string; local: strin
 
 // An ended single-date concert: 10 free tickets 30 days out, 10 more 10 days out (final 20).
 // One buyer (t10) also holds a ticket to the July run.
-function addPastConcert(root: string): void {
+function addPastConcert(root: string, registrationsPerDate = 10): void {
   const rows = [
-    ...Array.from({ length: 10 }, (_, i) => attendee(`p1${i}`, '71', 'General Admission (Free)', '2026-03-05T18:00:00Z', i === 0 ? { email: 't10@example.test' } : {})),
-    ...Array.from({ length: 10 }, (_, i) => attendee(`p2${i}`, '71', 'General Admission (Free)', '2026-03-25T18:00:00Z')),
+    ...Array.from({ length: registrationsPerDate }, (_, i) => attendee(`p1${i}`, '71', 'General Admission (Free)', '2026-03-05T18:00:00Z', i === 0 ? { email: 't10@example.test' } : {})),
+    ...Array.from({ length: registrationsPerDate }, (_, i) => attendee(`p2${i}`, '71', 'General Admission (Free)', '2026-03-25T18:00:00Z')),
   ];
   writeEvent(root, '700', { utc: '2026-04-04T23:00:00Z', local: '2026-04-04T16:00:00' }, '2026-04-05T01:00:00Z',
     [{ id: '71', name: 'General Admission (Free)', free: true, hidden: false, quantity_total: 500 }],
@@ -117,6 +117,32 @@ function runKernels(dataDir: string, body: string, now = SNAPSHOT, env?: Record<
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout) as Json;
 }
+
+test('sales card combines rolling counts and gross across dates without mixing projections', { skip: !PYTHON && 'python3 not available' }, (t) => {
+  const root = julySeriesFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  addPastConcert(root, 250);
+  const out = runKernels(root, `
+import eventbrite_kernels as kernels
+kernels._chart_daily_sales = lambda *args: None
+ids = ["901", "902"]
+card = sales_card(ids, "July series", False)
+expected = sales_projection("901", default_comparables("901"))
+final = sales_card(ids, "July series", True)
+print(json.dumps({
+    "card": card,
+    "projections": [{k: entry[k] for k in ("event_ids", "bucket", "mid", "low", "high")}
+                    for entry in expected["buckets"].values() if entry.get("mid") is not None],
+    "final_projections": final["projections"],
+}))`);
+  assert.deepEqual(out.projections, [{ event_ids: ['901'], bucket: 'free', mid: 30, low: 30, high: 30 }]);
+  assert.deepEqual(out.card, {
+    last_day: 5, last_week: 13, prior_week: 8,
+    gross: { '901': 0, '902': 25.02 },
+    projections: out.projections, as_of: '2026-06-25T09:18:00+00:00',
+  });
+  assert.deepEqual(out.final_projections, []);
+});
 
 test('series_overview keeps same-named dates apart with local labels', { skip: !PYTHON && 'python3 not available' }, (t) => {
   const root = julySeriesFixture();

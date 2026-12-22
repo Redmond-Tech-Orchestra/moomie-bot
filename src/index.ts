@@ -9,6 +9,7 @@ import { interruptActiveChatTurns } from './features/chat/active-turns.js';
 import { startStorageMaintenance } from './features/coding/storage-maintenance-service.js';
 import { logDocumentsStartup } from './features/documents/chat-tools.js';
 import { startDayOfCleanup } from './features/tracker/day-of-cleanup.js';
+import { startDailySalesCards } from './features/eventbrite/daily-sales-cards.js';
 
 // ─── Validate required env vars (secrets only — non-secrets have defaults in config.ts) ──
 const required = ['DISCORD_TOKEN', 'GITHUB_APP_PRIVATE_KEY_PATH'];
@@ -23,7 +24,7 @@ if (!process.env.GITHUB_WEBHOOK_SECRET) {
 }
 
 // ─── Start services ──────────────────────────────────────────────────────────
-await startDiscord();
+await startDiscord(() => startDailySalesCards(client));
 startServer(client);
 await startStorageMaintenance();
 warmupRepo();
