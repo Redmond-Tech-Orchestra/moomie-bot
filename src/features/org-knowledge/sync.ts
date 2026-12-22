@@ -1,14 +1,7 @@
 import { getDb, registerMigration } from '../../db.js';
-import {
-  client,
-  GuildScheduledEventEntityType,
-  GuildScheduledEventStatus,
-  type GuildScheduledEvent,
-  type TextChannel,
-} from '../../adapters/index.js';
+import { client, type TextChannel } from '../../adapters/index.js';
 import {
   CONCERT_SYNC_ENABLED,
-  DISCORD_GUILD_ID,
   GITHUB_OWNER,
   GITHUB_REPO,
   ROADMAP_PROJECT_NUMBER,
@@ -20,17 +13,13 @@ import { getAllEvents } from '../tracker/store.js';
 import { createLogger } from '../../logger.js';
 import {
   diffConcerts,
-  formatVenue,
   isTentative,
-  localDate,
-  matchEventsToShows,
   matchRoadmapIssue,
   matchTrackerEvent,
   parseShows,
   renderPinnedSummary,
   renderRoadmapSection,
   upsertManagedSection,
-  venueFor,
   type ConcertChange,
   type Venues,
 } from './concerts.js';
@@ -43,7 +32,6 @@ registerMigration((db) => {
     CREATE TABLE IF NOT EXISTS concert_sync_links (
       concert_id TEXT PRIMARY KEY,
       roadmap_issue INTEGER,
-      discord_event_ids TEXT,
       pin_channel_id TEXT,
       pin_message_id TEXT,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -54,23 +42,23 @@ registerMigration((db) => {
 interface SyncLink {
   concert_id: string;
   roadmap_issue: number | null;
-  discord_event_ids: string | null;
   pin_channel_id: string | null;
   pin_message_id: string | null;
 }
 
 function getLink(concertId: string): SyncLink {
-  const row = getDb().prepare(`SELECT * FROM concert_sync_links WHERE concert_id = ?`).get(concertId) as SyncLink | undefined;
-  return row ?? { concert_id: concertId, roadmap_issue: null, discord_event_ids: null, pin_channel_id: null, pin_message_id: null };
+  const row = getDb().prepare(
+    `SELECT concert_id, roadmap_issue, pin_channel_id, pin_message_id FROM concert_sync_links WHERE concert_id = ?`,
+  ).get(concertId) as SyncLink | undefined;
+  return row ?? { concert_id: concertId, roadmap_issue: null, pin_channel_id: null, pin_message_id: null };
 }
 
 function saveLink(link: SyncLink): void {
   getDb().prepare(`
-    INSERT INTO concert_sync_links (concert_id, roadmap_issue, discord_event_ids, pin_channel_id, pin_message_id, updated_at)
-    VALUES (@concert_id, @roadmap_issue, @discord_event_ids, @pin_channel_id, @pin_message_id, datetime('now'))
+    INSERT INTO concert_sync_links (concert_id, roadmap_issue, pin_channel_id, pin_message_id, updated_at)
+    VALUES (@concert_id, @roadmap_issue, @pin_channel_id, @pin_message_id, datetime('now'))
     ON CONFLICT(concert_id) DO UPDATE SET
       roadmap_issue = excluded.roadmap_issue,
-      discord_event_ids = excluded.discord_event_ids,
       pin_channel_id = excluded.pin_channel_id,
       pin_message_id = excluded.pin_message_id,
       updated_at = excluded.updated_at
@@ -87,8 +75,8 @@ const CONTENT_FILES = new Set([CONCERTS_PATH, VENUES_PATH]);
 
 /**
  * Handle a merged website PR: if it touched concert content, mirror changed
- * concerts into the Roadmap, Discord scheduled events, and pinned channel
- * summaries, then report what happened on the PR.
+ * concerts into the Roadmap and pinned channel summaries, then report what
+ * happened on the PR.
  */
 export async function handleWebsiteMerge(pr: { number: number; merged?: boolean; merge_commit_sha?: string | null }, repo: string): Promise<void> {
   if (!CONCERT_SYNC_ENABLED || repo !== GITHUB_REPO || !pr.merged || !pr.merge_commit_sha) return;
@@ -128,10 +116,9 @@ export async function syncConcert(change: ConcertChange, venues: Venues, sourceU
   const tentative = isTentative(concert);
 
   if (tentative) {
-    lines.push('- Roadmap and Discord event: skipped (tentative, not public yet)');
+    lines.push('- Roadmap: skipped (tentative, not public yet)');
   } else {
     lines.push(`- Roadmap: ${await syncRoadmap(change, venues, sourceUrl, link)}`);
-    lines.push(`- Discord event: ${await syncDiscordEvents(change, venues, link)}`);
   }
   lines.push(`- Channel pin: ${await syncPinnedSummary(change, venues, link)}`);
   saveLink(link);
@@ -174,57 +161,6 @@ async function syncRoadmap(change: ConcertChange, venues: Venues, sourceUrl: str
     log.warn(`Roadmap sync failed for ${concert.id}: ${errorText(err)}`);
     return `failed (${errorText(err)})`;
   }
-}
-
-async function syncDiscordEvents(change: ConcertChange, venues: Venues, link: SyncLink): Promise<string> {
-  const { concert, before } = change;
-  if (concert.status === 'past') return 'skipped (past concert)';
-  const shows = parseShows(concert);
-  try {
-    const guild = client.guilds.cache.get(DISCORD_GUILD_ID) ?? await client.guilds.fetch(DISCORD_GUILD_ID);
-    const fetched = await guild.scheduledEvents.fetch();
-    const active = [...fetched.values()].filter((e) => e.status === GuildScheduledEventStatus.Scheduled);
-    const candidates = active
-      .filter((e) => e.scheduledStartAt)
-      .map((e) => ({ id: e.id, date: localDate(e.scheduledStartAt!) }));
-    const linkedIds = link.discord_event_ids ? JSON.parse(link.discord_event_ids) as (string | null)[] : [];
-    const matched = matchEventsToShows(candidates, shows, before ? parseShows(before) : [], linkedIds);
-    link.discord_event_ids = JSON.stringify(matched.map((id) => id ?? null));
-
-    const location = formatVenue(venueFor(concert, venues));
-    const results: string[] = [];
-    for (const [i, id] of matched.entries()) {
-      const show = shows[i];
-      if (!id) {
-        results.push(`${show.label}: no scheduled event found`);
-        continue;
-      }
-      const event = active.find((e) => e.id === id)!;
-      results.push(`${show.label}: ${await updateScheduledEvent(event, show.start, location)}`);
-    }
-    return results.length ? results.join('; ') : 'no shows with dates';
-  } catch (err) {
-    log.warn(`Discord event sync failed for ${concert.id}: ${errorText(err)}`);
-    return `failed (${errorText(err)}; the bot needs the Manage Events permission)`;
-  }
-}
-
-async function updateScheduledEvent(event: GuildScheduledEvent, start: Date | undefined, location: string): Promise<string> {
-  const edits: Parameters<GuildScheduledEvent['edit']>[0] = {};
-  if (start && start.getTime() > Date.now() && event.scheduledStartTimestamp !== start.getTime()) {
-    edits.scheduledStartTime = start;
-    if (event.scheduledEndTimestamp) {
-      const duration = event.scheduledEndTimestamp - (event.scheduledStartTimestamp ?? event.scheduledEndTimestamp);
-      edits.scheduledEndTime = new Date(start.getTime() + Math.max(duration, 60 * 60_000));
-    }
-  }
-  if (event.entityType === GuildScheduledEventEntityType.External && event.entityMetadata?.location !== location) {
-    edits.entityMetadata = { location };
-    if (!edits.scheduledEndTime && event.scheduledEndTimestamp) edits.scheduledEndTime = new Date(event.scheduledEndTimestamp);
-  }
-  if (!Object.keys(edits).length) return `"${event.name}" already current`;
-  await event.edit(edits);
-  return `updated "${event.name}"`;
 }
 
 async function syncPinnedSummary(change: ConcertChange, venues: Venues, link: SyncLink): Promise<string> {
