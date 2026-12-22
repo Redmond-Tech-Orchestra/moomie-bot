@@ -106,7 +106,6 @@ docker compose up -d bot
 
 ```bash
 npm run deploy          # Syncs files to server, rebuilds Docker container
-npm run deploy-commands # Registers slash commands with Discord (run after adding/changing commands)
 ```
 
 The GitHub Action builds the production image on a GitHub-hosted runner, pushes
@@ -115,6 +114,11 @@ server. It passes a short-lived `GITHUB_TOKEN` to the server for the pull and
 removes the temporary Docker credentials afterward. No registry credential is
 persisted on the host. The server no longer needs to build images for the
 automated deployment.
+
+Slash commands are registered automatically when the container starts, and only when their
+definitions changed since the last successful registration (a hash is kept in the data volume as
+`registered-commands.sha256`). To force a re-registration, e.g. after editing commands in the Discord
+developer portal, set `FORCE_DEPLOY_COMMANDS=1` or run `npm run deploy-commands -- --force`.
 
 The shared deploy script pulls the prebuilt image before draining, waits for
 coding jobs and chat turns, tags the running image as
@@ -343,7 +347,7 @@ export async function execute(ctx: CommandContext, args: string): Promise<void> 
 ```
 
 3. Register in `src/commands/command-registry.ts`
-4. Run `npm run deploy-commands`
+4. Deploy. The new command is registered with Discord on the next container start (locally, run `npm run deploy-commands`)
 
 ## Adding a New Platform
 
