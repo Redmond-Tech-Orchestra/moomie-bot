@@ -213,6 +213,27 @@ test('/mcp OAuth: consent, GitHub sign-in, moomie-only tokens, refresh re-checks
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams(params),
   });
+  /** Consent -> GitHub -> callback; returns where moomie sent the browser back to. */
+  const approveAndCallback = async () => {
+    const res = await approve();
+    const gh = new URL(res.headers.get('location')!);
+    const cb = await fetch(`${base}/oauth/callback?code=gh-code&state=${gh.searchParams.get('state')}`, {
+      headers: { Cookie: /moomie_mcp_callback=[^;,]+/.exec(res.headers.get('set-cookie') ?? '')![0] },
+      redirect: 'manual',
+    });
+    return new URL(cb.headers.get('location')!);
+  };
+  const signIn = async () => {
+    const res = await token({
+      grant_type: 'authorization_code',
+      code: (await approveAndCallback()).searchParams.get('code')!,
+      code_verifier: PKCE.verifier,
+      client_id: registered.client_id,
+      redirect_uri: REDIRECT,
+    });
+    assert.equal(res.status, 200);
+    return await res.json() as { access_token: string; refresh_token: string };
+  };
   const issuedRes = await token({
     grant_type: 'authorization_code',
     code: back.searchParams.get('code')!,
@@ -242,16 +263,8 @@ test('/mcp OAuth: consent, GitHub sign-in, moomie-only tokens, refresh re-checks
   assert.equal(refreshed.status, 200);
   const rotated = await refreshed.json() as { access_token: string; refresh_token: string };
   assert.equal((await callMcp(rotated.access_token)).status, 200);
-  const replay = await token({ grant_type: 'refresh_token', refresh_token: issued.refresh_token, client_id: registered.client_id });
-  assert.equal(replay.status, 400);
 
-  admins.delete('admin');
-  const demoted = await token({ grant_type: 'refresh_token', refresh_token: rotated.refresh_token, client_id: registered.client_id });
-  assert.equal(demoted.status, 400);
-  assert.equal((await demoted.json() as { error: string }).error, 'invalid_grant');
-
-  // Revocation kills an access token immediately.
-  admins.add('admin');
+  // Revoking an access token kills it immediately; its refresh token still works.
   const revoke = await fetch(`${base}/revoke`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -259,5 +272,23 @@ test('/mcp OAuth: consent, GitHub sign-in, moomie-only tokens, refresh re-checks
   });
   assert.equal(revoke.status, 200);
   assert.equal((await callMcp(rotated.access_token)).status, 401);
+  const rotated2 = await (await token({ grant_type: 'refresh_token', refresh_token: rotated.refresh_token, client_id: registered.client_id })).json() as { access_token: string; refresh_token: string };
+  assert.equal((await callMcp(rotated2.access_token)).status, 200);
+
+  // Replaying a spent refresh token revokes every token from that sign-in.
+  const replay = await token({ grant_type: 'refresh_token', refresh_token: issued.refresh_token, client_id: registered.client_id });
+  assert.equal(replay.status, 400);
+  assert.equal((await callMcp(rotated2.access_token)).status, 401);
+  assert.equal((await token({ grant_type: 'refresh_token', refresh_token: rotated2.refresh_token, client_id: registered.client_id })).status, 400);
+
+  // A fresh sign-in is unaffected; losing admin blocks its next refresh.
+  const second = await signIn();
+  assert.equal((await callMcp(second.access_token)).status, 200);
+  admins.delete('admin');
+  const demoted = await token({ grant_type: 'refresh_token', refresh_token: second.refresh_token, client_id: registered.client_id });
+  assert.equal(demoted.status, 400);
+  assert.equal((await demoted.json() as { error: string }).error, 'invalid_grant');
+  assert.equal((await callMcp(second.access_token)).status, 401);
+  assert.equal((await approveAndCallback()).searchParams.get('error'), 'access_denied');
 });
 

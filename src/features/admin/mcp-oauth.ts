@@ -332,40 +332,52 @@ export class GitHubOAuthProxy implements OAuthServerProvider {
     const claims = this.tokens.verify(refreshToken, 'refresh');
     if (!claims || claims.cid !== client.client_id) throw new InvalidGrantError('Invalid refresh token');
 
-    // Mark used before awaiting GitHub so a concurrent replay can't also succeed.
-    this.tokens.revoke(claims);
+    // Mark spent before awaiting GitHub so a concurrent replay can't also succeed.
+    if (!this.tokens.consumeRefresh(claims)) {
+      log.warn(`MCP refresh token reuse for ${claims.sub}; revoked that sign-in's tokens`);
+      throw new InvalidGrantError('Refresh token already used');
+    }
     let admin: boolean;
     try {
       admin = await this.github.isOrgAdmin(claims.sub);
     } catch (err) {
-      this.tokens.unrevoke(claims.jti);
+      this.tokens.unconsumeRefresh(claims);
       log.error('Org admin re-check failed during MCP token refresh:', err);
       throw new ServerError('Could not verify org membership with GitHub');
     }
     if (!admin) {
       log.warn(`Refused MCP token refresh for ${claims.sub}: no longer an active ${GITHUB_OWNER} org admin`);
+      this.tokens.revokeFamily(claims);
       throw new InvalidGrantError(`${claims.sub} is no longer an admin of ${GITHUB_OWNER}`);
     }
-    return this.issueTokens(claims.sub, client.client_id);
+    return this.issueTokens(claims.sub, client.client_id, claims.fam);
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
     return this.mcpVerifier.verifyAccessToken(token);
   }
 
-  /** Revokes moomie tokens issued to this client. Other tokens are ignored (RFC 7009). */
+  /**
+   * Revokes moomie tokens issued to this client; revoking a refresh token ends
+   * the whole sign-in. Other tokens are ignored (RFC 7009).
+   */
   async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
-    const claims: MoomieTokenClaims | null =
-      this.tokens.verify(request.token, 'access') ?? this.tokens.verify(request.token, 'refresh');
-    if (claims && claims.cid === client.client_id) this.tokens.revoke(claims);
+    const access = this.tokens.verify(request.token, 'access');
+    if (access) {
+      if (access.cid === client.client_id) this.tokens.revoke(access);
+      return;
+    }
+    const refresh: MoomieTokenClaims | null = this.tokens.verify(request.token, 'refresh');
+    if (refresh && refresh.cid === client.client_id) this.tokens.revokeFamily(refresh);
   }
 
-  private issueTokens(login: string, clientId: string): OAuthTokens {
+  private issueTokens(login: string, clientId: string, family?: string): OAuthTokens {
+    const refresh = this.tokens.issue('refresh', login, clientId, family);
     return {
-      access_token: this.tokens.issue('access', login, clientId).token,
+      access_token: this.tokens.issue('access', login, clientId, refresh.claims.fam).token,
       token_type: 'bearer',
       expires_in: ACCESS_TOKEN_TTL_S,
-      refresh_token: this.tokens.issue('refresh', login, clientId).token,
+      refresh_token: refresh.token,
     };
   }
 

@@ -26,16 +26,17 @@ The MCP client instead gets moomie tokens, which are useless against GitHub:
 - **Access token** (`mcp_at.…`): valid for 1 hour, only for this server's
   `/mcp` resource, bound to the client that requested it.
 - **Refresh token** (`mcp_rt.…`): valid for 30 days, bound to the client, and
-  rotated on every use (a used refresh token is rejected). Each refresh
-  re-checks org-admin status with GitHub, so removing someone's admin role
-  cuts them off within an hour.
+  rotated on every use. Presenting an already-used refresh token is treated as
+  theft: every token from that sign-in is revoked and the user must sign in
+  again. Each refresh re-checks org-admin status with GitHub, so removing
+  someone's admin role cuts them off within an hour. Revoking a refresh token
+  through `/revoke` also ends that sign-in.
 
 The tokens are HMAC-signed, not stored. The signing key is `MCP_TOKEN_SECRET`
 if set, otherwise a key derived from `GITHUB_APP_CLIENT_SECRET`. Rotating
-either one signs everyone out. Revoked tokens (`/revoke`) and used refresh
-tokens are tracked in memory, so a restart forgets them. Registered clients
-are also kept in memory, so after a deploy MCP clients register and sign in
-again.
+either one signs everyone out. Revocations and used refresh tokens are tracked
+in memory, so a restart forgets them. Registered clients are also kept in
+memory, so after a deploy MCP clients register and sign in again.
 
 `/mcp` rejects GitHub App user tokens (`ghu_`) outright, since they carry the
 app's repository permissions.
