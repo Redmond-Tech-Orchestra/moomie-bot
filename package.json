@@ -28,7 +28,9 @@
     "discord.js": "^14.16.0",
     "dotenv": "^16.4.0",
     "express": "^4.21.0",
+    "fflate": "^0.8.4",
     "qrcode": "^1.5.4",
+    "unpdf": "^3.1.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {

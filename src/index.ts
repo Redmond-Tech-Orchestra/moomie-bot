@@ -7,6 +7,7 @@ import { scrubStoredSecrets, startLogPruning } from './logger.js';
 import { reapStaleSandboxes } from './features/sandbox/python-runner.js';
 import { interruptActiveChatTurns } from './features/chat/active-turns.js';
 import { startStorageMaintenance } from './features/coding/storage-maintenance-service.js';
+import { logDocumentsStartup } from './features/documents/chat-tools.js';
 
 // ─── Validate required env vars (secrets only — non-secrets have defaults in config.ts) ──
 const required = ['DISCORD_TOKEN', 'GITHUB_APP_PRIVATE_KEY_PATH'];
@@ -36,6 +37,7 @@ try {
   console.error('[Startup] Secret scrub of stored logs failed:', err);
 }
 startLogPruning();
+logDocumentsStartup();
 
 // Reap any python sandbox tmpdirs left over from a prior crash (older than 1h).
 // Normal runs clean up in a `finally`; this only matters after SIGKILL / OOM.

@@ -30,6 +30,7 @@ import { syncArchive } from '../eventbrite/sync.js';
 import { getLiveSales } from '../eventbrite/live.js';
 import { analyze as analyzeEventbrite } from '../eventbrite/analyze.js';
 import { executeWebsiteUpdate } from '../website/handle-command.js';
+import { buildDocumentTools } from '../documents/chat-tools.js';
 import { createLogger } from '../../logger.js';
 
 const log = createLogger('Chat');
@@ -459,6 +460,8 @@ export function buildChatTools(ctx: ToolCallContext): Record<string, Tool> {
       execute: async (args) => executeTool(decl.name, args, ctx),
     });
   }
+  // OneDrive/SharePoint document tools; empty when Graph isn't configured.
+  Object.assign(tools, buildDocumentTools());
   return tools;
 }
 
