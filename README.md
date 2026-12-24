@@ -12,7 +12,7 @@ backups, deploy flows, request diagrams), see the
 |---------|-------------|
 | `/board [event]` | Consolidated action board — open items, overdue, by event or opted-in channel swimlane. Uses AI to merge duplicates and group related tasks |
 | `/events` | List upcoming events with T-minus countdowns |
-| `/planning [concert]` | Private, read-only card of overdue, active, and upcoming deliverables from the GitHub Concert Planning board |
+| `/concert-status [concert]` | Private, read-only card of overdue, active, and upcoming deliverables from the GitHub Concert Planning board |
 | `/digest [window]` | AI-generated summary of recent server activity (default: 1 week) |
 | `/website <task>` | Creates a GitHub issue, triggers AI agent to code changes, opens a PR |
 | `/remind <text>` | Natural language reminder — supports `@user`, `#channel`, relative/absolute times |
@@ -331,8 +331,8 @@ Concert deliverables live on the GitHub org project **Concert Planning**
 `planning` repo, with Team, Start, Due, and the concert as its milestone. See
 that repo's README for how they're created. Moomie only reads the board:
 
-- `/planning [concert]` shows a card, visible only to the person who ran it,
-  with **Overdue** (Due has passed),
+- `/concert-status [concert]` shows a card, visible only to the person who ran
+  it, with **Overdue** (Due has passed),
   **Active** (In Progress, or Start has arrived) and **Upcoming** (starts or is
   due in the next 14 days) deliverables, with team, assignees and due date.
   Closed and Done items are left out, and so are the concerts' Roadmap parent
@@ -348,8 +348,8 @@ issues, and closing a tracker item doesn't touch the board.
 
 Permissions: the GitHub App needs **Organization projects: Read** (already
 covered by Read and write) and must be installed on the `planning` repo.
-Otherwise `/planning` says it can't read the board, and items from repos it
-can't see are counted as hidden. Set `PLANNING_PROJECT_NUMBER=` (empty) to
+Otherwise `/concert-status` says it can't read the board, and items from repos
+it can't see are counted as hidden. Set `PLANNING_PROJECT_NUMBER=` (empty) to
 turn this off.
 
 ## Admin
