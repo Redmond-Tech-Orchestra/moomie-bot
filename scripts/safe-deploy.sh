@@ -158,5 +158,21 @@ fi
 
 drained=0   # new container starts un-drained; nothing to undo on exit now
 
+# The container registers slash commands before starting the bot (Dockerfile CMD),
+# but a Discord API failure there is only logged. Surface it here so the deploy says
+# whether new or changed commands are live, and retry once before failing.
+echo "==> Slash command registration:"
+registration_log="$(docker logs moomie-bot 2>&1 | grep -E 'Slash commands unchanged|Registering [0-9]+ global commands|Global commands registered|Cleared guild commands|Failed to register commands|could not save registration state' || true)"
+printf '%s\n' "${registration_log:-   (no registration output found)}" | sed 's/^/   /'
+if ! grep -qE 'Slash commands unchanged|Global commands registered' <<<"$registration_log"; then
+  echo "   registration not confirmed; retrying once…"
+  retry_log="$(docker exec moomie-bot node dist/deploy-commands.js 2>&1 || true)"
+  printf '%s\n' "$retry_log" | sed 's/^/   /'
+  if ! grep -qE 'Slash commands unchanged|Global commands registered' <<<"$retry_log"; then
+    echo "Slash command registration failed; the bot is running, but new or changed commands may not appear." >&2
+    exit 1
+  fi
+fi
+
 echo "==> Done."
 docker ps --filter name=moomie-bot --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
