@@ -44,6 +44,11 @@ export interface CommandContext {
    */
   replyWithFiles?: (text: string, files: Array<{ name: string; data: Buffer }>) => Promise<void>;
   /**
+   * Reply (or edit the deferred reply) with rich cards. Optional: platforms
+   * without embeds omit it and callers fall back to text.
+   */
+  replyWithEmbeds?: (embeds: Array<{ title: string; description: string; url?: string; color?: number }>) => Promise<void>;
+  /**
    * Start a thread off the current reply so all follow-up work (issue
    * updates, PR notifications, revision results) can be grouped together.
    * Returns the new thread's channel id, or `undefined` if threads are not

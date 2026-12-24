@@ -14,6 +14,7 @@ import { handleSalesCardComponent, isSalesCardComponent } from '../features/even
 import { initScheduler } from '../features/remind/scheduler.js';
 import { syncEvents, registerChannelWatcher } from '../features/tracker/event-watcher.js';
 import { autocompleteEvent } from '../features/tracker/autocomplete.js';
+import { autocompleteConcert as autocompletePlanningConcert } from '../features/planning/handle-command.js';
 import { registerConversationWatcher } from '../features/tracker/conversation-watcher.js';
 import { isTrackerThread } from '../features/tracker/store.js';
 import { isTrackingMessage } from '../features/tracker/tracking-summary.js';
@@ -137,6 +138,14 @@ function buildContext(interaction: ChatInputCommandInteraction, overrides?: { ta
         await interaction.reply(payload);
       }
     },
+    replyWithEmbeds: async (embeds) => {
+      const payload = { content: '', embeds, components: [], allowedMentions: { parse: [] } };
+      if (deferred) {
+        await interaction.editReply(payload);
+      } else {
+        await interaction.reply(payload);
+      }
+    },
     startThread: async (name: string) => {
       try {
         // The reply message is the natural anchor for the thread, so callers
@@ -192,8 +201,11 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
     }
 
     if (interaction.isAutocomplete()) {
-      if (interaction.options.getFocused(true).name === 'event') {
+      const focused = interaction.options.getFocused(true).name;
+      if (focused === 'event') {
         await autocompleteEvent(interaction);
+      } else if (focused === 'concert' && interaction.commandName === 'planning') {
+        await autocompletePlanningConcert(interaction);
       }
       return;
     }
@@ -257,6 +269,7 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
         || interaction.options.getString('link')
         || interaction.options.getString('window')
         || interaction.options.getString('mode')
+        || interaction.options.getString('concert')
         || interaction.options.getInteger('event')?.toString()
         || '';
 
