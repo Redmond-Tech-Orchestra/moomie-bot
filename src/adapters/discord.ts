@@ -204,7 +204,7 @@ export async function startDiscord(afterTrackerSync: () => void): Promise<void> 
       const focused = interaction.options.getFocused(true).name;
       if (focused === 'event') {
         await autocompleteEvent(interaction);
-      } else if (focused === 'concert' && interaction.commandName === 'planning') {
+      } else if (focused === 'concert' && interaction.commandName === 'concert-status') {
         await autocompletePlanningConcert(interaction);
       }
       return;

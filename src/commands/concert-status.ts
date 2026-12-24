@@ -1,7 +1,7 @@
 import { SlashCommandBuilder } from 'discord.js';
 
 export const data = new SlashCommandBuilder()
-  .setName('planning')
+  .setName('concert-status')
   .setDescription('Show overdue, active, and upcoming deliverables from the Concert Planning board')
   .addStringOption((option) => option
     .setName('concert')

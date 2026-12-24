@@ -70,7 +70,7 @@ export const ROADMAP_REPO = process.env.ROADMAP_REPO || 'Roadmap';
 // updates. Writing needs the GitHub App's "Organization projects: read & write".
 export const ROADMAP_PROJECT_NUMBER = process.env.ROADMAP_PROJECT_NUMBER ?? '1';
 // Org Projects (v2) number for "Concert Planning": one issue per concert
-// deliverable in the planning repo. Moomie only reads it (/planning and chat),
+// deliverable in the planning repo. Moomie only reads it (/concert-status and chat),
 // which needs the GitHub App's "Organization projects: read" and access to the
 // planning repo. Empty disables it.
 export const PLANNING_PROJECT_NUMBER = process.env.PLANNING_PROJECT_NUMBER ?? '2';

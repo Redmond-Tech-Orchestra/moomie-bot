@@ -7,7 +7,7 @@ import { formatPlanningCard, matchConcert, planningConcerts, summarizePlanning }
 
 const log = createLogger('Planning');
 
-export const name = 'planning';
+export const name = 'concert-status';
 export const description = 'Show overdue, active, and upcoming concert planning deliverables';
 
 export async function execute(ctx: CommandContext, args: string): Promise<void> {
