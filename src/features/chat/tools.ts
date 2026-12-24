@@ -37,6 +37,7 @@ import { executeWebsiteUpdate } from '../website/handle-command.js';
 import { buildDocumentTools } from '../documents/chat-tools.js';
 import { buildMemoryTools } from '../memory/tools.js';
 import { buildOrgKnowledgeTools } from '../org-knowledge/website-content.js';
+import { buildPlanningTools } from '../planning/tools.js';
 import { createLogger } from '../../logger.js';
 
 const log = createLogger('Chat');
@@ -473,7 +474,7 @@ export function buildChatTools(ctx: ToolCallContext): Record<string, Tool> {
     });
   }
   // Document tools are empty when Graph isn't configured.
-  return { ...tools, ...buildMemoryTools(ctx), ...buildOrgKnowledgeTools(), ...buildDocumentTools() };
+  return { ...tools, ...buildMemoryTools(ctx), ...buildOrgKnowledgeTools(), ...buildPlanningTools(), ...buildDocumentTools() };
 }
 
 // ─── Tool Implementations ────────────────────────────────────────────────────

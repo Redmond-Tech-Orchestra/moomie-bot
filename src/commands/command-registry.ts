@@ -9,6 +9,7 @@ import * as feedback from '../features/feedback/handle-command.js';
 import * as salesReport from '../features/eventbrite/handle-sales-report.js';
 import * as salesCard from '../features/eventbrite/handle-sales-card.js';
 import * as memory from '../features/memory/handle-command.js';
+import * as planning from '../features/planning/handle-command.js';
 
 export const handlers: Map<string, CommandHandler> = new Map();
 
@@ -22,3 +23,4 @@ handlers.set(feedback.name, feedback);
 handlers.set(salesReport.name, salesReport);
 handlers.set(salesCard.name, salesCard);
 handlers.set(memory.name, memory);
+handlers.set(planning.name, planning);
