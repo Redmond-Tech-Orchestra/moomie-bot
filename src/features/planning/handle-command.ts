@@ -15,7 +15,8 @@ export async function execute(ctx: CommandContext, args: string): Promise<void> 
     await ctx.reply('The Concert Planning board is not configured (`PLANNING_PROJECT_NUMBER`).');
     return;
   }
-  await ctx.deferReply();
+  // The board is private, so only the person who asked sees the card.
+  await ctx.deferReply(true);
   let board;
   try {
     board = await getPlanningBoard({ fresh: true });
