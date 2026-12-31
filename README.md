@@ -328,12 +328,14 @@ it tells you and keeps updating the unpinned card.
 
 Concert deliverables live on the GitHub org project **Concert Planning**
 (`PLANNING_PROJECT_NUMBER`, default `2`): one issue per deliverable in the
-`planning` repo, with Team, Start, Due, and the concert as its milestone. See
-that repo's README for how they're created. Moomie only reads the board:
+`planning` repo, with the org issue fields `Team`, `Start date`, and
+`Target date`, and the concert as its milestone. Moomie reads those values from
+the issue and `Status` from the board. See the planning repo's README for how
+deliverables are created:
 
 - `/concert-status [concert]` shows a card, visible only to the person who ran
-  it, with **Overdue** (Due has passed),
-  **Active** (In Progress, or Start has arrived) and **Upcoming** (starts or is
+  it, with **Overdue** (Target date has passed),
+  **Active** (In Progress, or Start date has arrived) and **Upcoming** (starts or is
   due in the next 14 days) deliverables, with team, assignees and due date.
   Closed and Done items are left out, and so are the concerts' Roadmap parent
   issues. The concert option autocompletes from milestones with open work.

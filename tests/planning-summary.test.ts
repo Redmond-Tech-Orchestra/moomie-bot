@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readPlanningIssueFields } from '../src/features/planning/board.js';
 import {
   formatPlanningCard,
   matchConcert,
@@ -29,6 +30,39 @@ function item(overrides: Partial<PlanningItem> = {}): PlanningItem {
 }
 
 const today = '2027-03-01';
+
+test('org issue dates drive grouping and the Team option appears in the card', () => {
+  function deliverable(start: string, target: string): PlanningItem {
+    return item(readPlanningIssueFields([
+      null,
+      { __typename: 'IssueFieldSingleSelectValue', field: { name: 'Team' }, name: 'Marketing' },
+      { __typename: 'IssueFieldDateValue', field: { name: 'Target date' }, value: target },
+      { __typename: 'IssueFieldDateValue', field: { name: 'Start date' }, value: start },
+      { __typename: 'IssueFieldDateValue', field: { name: 'Due' }, value: '2027-01-01' },
+    ]));
+  }
+
+  const overdue = deliverable('2027-02-20', '2027-02-27');
+  const active = deliverable('2027-03-01', '2027-03-08');
+  const upcoming = deliverable('2027-03-12', '2027-03-26');
+  const summary = summarizePlanning([overdue, active, upcoming], today);
+  assert.deepEqual(summary.overdue, [overdue]);
+  assert.deepEqual(summary.active, [active]);
+  assert.deepEqual(summary.upcoming, [upcoming]);
+  const card = formatPlanningCard(summary, {
+    today, boardUrl: 'https://example.test', boardTitle: 'Concert Planning',
+  });
+  assert.match(card.description, /Marketing/);
+});
+
+test('missing org issue fields stay unset', () => {
+  assert.deepEqual(readPlanningIssueFields(), { team: null, start: null, due: null });
+  assert.deepEqual(readPlanningIssueFields([
+    { __typename: 'IssueFieldTextValue' },
+    { __typename: 'IssueFieldSingleSelectValue', field: null, name: 'Marketing' },
+    { __typename: 'IssueFieldDateValue', field: { name: 'Start date' }, value: '2027-03-01' },
+  ]), { team: null, start: '2027-03-01', due: null });
+});
 
 test('summarizePlanning groups open deliverables by due date, start date and status', () => {
   const overdue = item({ start: '2027-02-20', due: '2027-02-27' });
