@@ -26,9 +26,6 @@ const QUERY = `
           nodes {
             isArchived
             status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-            team: fieldValueByName(name: "Team") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
-            start: fieldValueByName(name: "Start") { ... on ProjectV2ItemFieldDateValue { date } }
-            due: fieldValueByName(name: "Due") { ... on ProjectV2ItemFieldDateValue { date } }
             content {
               __typename
               ... on Issue {
@@ -36,6 +33,19 @@ const QUERY = `
                 repository { name }
                 milestone { title dueOn }
                 assignees(first: 10) { nodes { login } }
+                issueFieldValues(first: 100) {
+                  nodes {
+                    __typename
+                    ... on IssueFieldDateValue {
+                      value
+                      field { ... on IssueFieldDate { name } }
+                    }
+                    ... on IssueFieldSingleSelectValue {
+                      name
+                      field { ... on IssueFieldSingleSelect { name } }
+                    }
+                  }
+                }
               }
             }
           }
@@ -45,12 +55,32 @@ const QUERY = `
   }
 `;
 
+interface IssueFieldValue {
+  __typename: string;
+  field?: { name?: string } | null;
+  value?: string;
+  name?: string;
+}
+
+export function readPlanningIssueFields(
+  fields: (IssueFieldValue | null)[] = [],
+): Pick<PlanningItem, 'team' | 'start' | 'due'> {
+  const result: Pick<PlanningItem, 'team' | 'start' | 'due'> = { team: null, start: null, due: null };
+  for (const field of fields) {
+    if (field?.__typename === 'IssueFieldDateValue') {
+      if (field.field?.name === 'Start date') result.start = field.value ?? null;
+      if (field.field?.name === 'Target date') result.due = field.value ?? null;
+    }
+    if (field?.__typename === 'IssueFieldSingleSelectValue' && field.field?.name === 'Team') {
+      result.team = field.name ?? null;
+    }
+  }
+  return result;
+}
+
 interface ItemNode {
   isArchived: boolean;
   status: { name?: string } | null;
-  team: { name?: string } | null;
-  start: { date?: string } | null;
-  due: { date?: string } | null;
   content: {
     __typename: string;
     number?: number;
@@ -60,6 +90,7 @@ interface ItemNode {
     repository?: { name: string };
     milestone?: { title: string; dueOn: string | null } | null;
     assignees?: { nodes: { login: string }[] };
+    issueFieldValues?: { nodes: (IssueFieldValue | null)[] | null } | null;
   } | null;
 }
 
@@ -109,9 +140,7 @@ async function fetchPlanningBoard(): Promise<PlanningBoard> {
         repo: issue.repository?.name ?? '',
         open: issue.state === 'OPEN',
         status: node.status?.name ?? null,
-        team: node.team?.name ?? null,
-        start: node.start?.date ?? null,
-        due: node.due?.date ?? null,
+        ...readPlanningIssueFields(issue.issueFieldValues?.nodes ?? undefined),
         milestone: issue.milestone?.title ?? null,
         milestoneDue: issue.milestone?.dueOn?.slice(0, 10) ?? null,
         assignees: issue.assignees?.nodes.map((a) => a.login) ?? [],
